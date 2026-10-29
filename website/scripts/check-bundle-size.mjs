@@ -205,7 +205,9 @@ export const CHUNK_BUDGETS = {
   // 1164 KB ceiling, its headroom spent by first-load growth across many features since
   // 5bfaa5f4a9; the Profile tab's Credits used row and page added the last part.
   'first-load-1': 1189 * KB, // measured 1,192,747 B
-  'first-load-2': 1273 * KB, // measured 1,277,803 B
+  // Raised by 2 KB, not re-measured (#24639): the organization sign-in adds 1,321 B here
+  // (main @ 9cfaec34dd: 1,303,460 B, 92 B left; with this change: 1,304,781 B).
+  'first-load-2': 1275 * KB, // measured 1,277,803 B
   //
   // `main` re-measured on an analyze build of main @ d95060b87c, same 5% rule
   // (#43195): it was 338 B over its 1410 KB ceiling, its headroom spent by
