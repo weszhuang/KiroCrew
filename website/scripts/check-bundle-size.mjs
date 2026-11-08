@@ -204,8 +204,12 @@ export const CHUNK_BUDGETS = {
   // Re-measured over main @ 3cdd5c7393 plus #46216 with 2% headroom: it was 811 B over its
   // 1164 KB ceiling, its headroom spent by first-load growth across many features since
   // 5bfaa5f4a9; the Profile tab's Credits used row and page added the last part.
+  // Re-measured over main @ 8f2214ac0b plus #31959 with 2% headroom: it was 5,621 B over its
+  // 1273 KB ceiling. The sidebar's app menu and its update and attention marks add 7,526 B to
+  // the first load, because the rail draws them on every page, and the size cut put 10,563 B
+  // of the shift here. The first load goes from 8.45 MB to 8.46 MB of its 8.77 MB budget.
   'first-load-1': 1189 * KB, // measured 1,192,747 B
-  'first-load-2': 1273 * KB, // measured 1,277,803 B
+  'first-load-2': 1305 * KB, // measured 1,309,173 B
   //
   // `main` re-measured on an analyze build of main @ d95060b87c, same 5% rule
   // (#43195): it was 338 B over its 1410 KB ceiling, its headroom spent by
