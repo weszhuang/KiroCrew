@@ -4,10 +4,13 @@ import path from 'node:path'
 import { resolveBuildBase, vendorImportMap, withoutServiceWorker, SW_REGISTER_CALL } from '../../scripts/lib/basePath.mjs'
 import {
   BASE_PATH,
+  frameDocumentBase,
+  withoutPaneBase,
   appPathname,
   installBasePathDomShims,
   installBasePathShims,
   rebaseUrl,
+  resolveRuntimeBasePath,
   routerBasename,
   toBasePath,
   withBase,
@@ -86,6 +89,39 @@ describe('stock build', () => {
     const before = { ...win }
     expect(installBasePathShims(win as never)).toBe(false)
     expect(win).toEqual(before)
+  })
+})
+
+describe('resolveRuntimeBasePath (pane relay runtime base, RFC Phase 2b)', () => {
+  it('returns the capability prefix when the pane is served through the relay', () => {
+    // The SAME bundle is served at /instance-pane/<cap>/ on the hub origin; its
+    // root-relative calls must resolve under that prefix, not escape to the hub.
+    expect(resolveRuntimeBasePath('/instance-pane/CAP123/', '')).toBe('/instance-pane/CAP123')
+    expect(resolveRuntimeBasePath('/instance-pane/CAP123/chat/x', '')).toBe('/instance-pane/CAP123')
+    expect(resolveRuntimeBasePath('/instance-pane/CAP123', '')).toBe('/instance-pane/CAP123')
+  })
+
+  it('falls back to the build base off the relay prefix (loopback byte-identical)', () => {
+    expect(resolveRuntimeBasePath('/', '')).toBe('')
+    expect(resolveRuntimeBasePath('/chat/abc', '')).toBe('')
+    // A sub-path build keeps its build base when not relayed.
+    expect(resolveRuntimeBasePath('/proxy/kc/chat', '/proxy/kc')).toBe('/proxy/kc')
+  })
+
+  it('ignores a relay prefix with no capability segment', () => {
+    expect(resolveRuntimeBasePath('/instance-pane/', '')).toBe('')
+    expect(resolveRuntimeBasePath('/instance-pane', '')).toBe('')
+  })
+
+  it('a pane-relay runtime base makes every transport rebase under the prefix', () => {
+    const base = resolveRuntimeBasePath('/instance-pane/CAP/', '')
+    // The API, asset and WebSocket URLs the SPA builds root-relative now resolve
+    // under the capability prefix instead of the hub root.
+    expect(withBase('/api/sessions', base)).toBe('/instance-pane/CAP/api/sessions')
+    expect(withBase('/assets/app.js', base)).toBe('/instance-pane/CAP/assets/app.js')
+    expect(rebaseUrl('wss://host/api/ws', 'host', base)).toBe('wss://host/instance-pane/CAP/api/ws')
+    // A third-party origin is never rewritten.
+    expect(rebaseUrl('https://other/api', 'host', base)).toBe('https://other/api')
   })
 })
 
@@ -274,5 +310,24 @@ describe('call sites the shims cannot reach', () => {
     }
     walk(root)
     expect(offenders).toEqual([])
+  })
+})
+
+describe('frame documents never carry the relayed pane base', () => {
+  const PANE = '/instance-pane/LIVE-cap_123'
+
+  it('names the build base in a relayed pane, the runtime base elsewhere', () => {
+    expect(frameDocumentBase(PANE, '')).toBe('')
+    expect(frameDocumentBase(PANE, '/sub')).toBe('/sub')
+    expect(frameDocumentBase('/sub', '/sub')).toBe('/sub')
+    expect(frameDocumentBase('', '')).toBe('')
+  })
+
+  it('scrubs the pane base from a document leaving a relayed pane', () => {
+    const html = `<script src="${PANE}/vendor/tailwind.js"></script><a href="${PANE}/chat">x</a>`
+    const out = withoutPaneBase(html, PANE, '')
+    expect(out).not.toContain('LIVE-cap_123')
+    expect(out).toBe('<script src="/vendor/tailwind.js"></script><a href="/chat">x</a>')
+    expect(withoutPaneBase(html, '', '')).toBe(html)
   })
 })

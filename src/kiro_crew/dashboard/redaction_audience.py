@@ -149,10 +149,12 @@ def request_audience(request: web.Request) -> str:
         from kiro_crew.dashboard.handlers.source_providers import (
             is_host_owner_dashboard_request,
         )
+        from kiro_crew.dashboard.instance_pane_marker import relayed_by_pane
 
         # The machine owner alone: a Shared Crew teammate passes the owner gate, but
-        # the owner's OFF covers only what the owner sees.
-        if is_host_owner_dashboard_request(request):
+        # the owner's OFF covers only what the owner sees; a request the pane relay
+        # forwarded for a capability holder is no owner view either.
+        if is_host_owner_dashboard_request(request) and not relayed_by_pane(request):
             return redaction_seams.OWNER_DASHBOARD
     except Exception:
         logger.debug("redaction audience: owner check failed; read as non-owner", exc_info=True)

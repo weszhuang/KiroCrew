@@ -16,7 +16,72 @@
  */
 
 /** `import.meta.env.BASE_URL` without its trailing slash; `''` at the root. */
-export const BASE_PATH: string = toBasePath(import.meta.env.BASE_URL)
+export const BUILD_BASE_PATH: string = toBasePath(import.meta.env.BASE_URL)
+
+/** The prefix a relayed pane is served under (RFC rfc-remote-crew-pane-relay). */
+const PANE_RELAY_PREFIX = '/instance-pane/'
+
+/**
+ * The base path to use at RUNTIME, which differs from the build-time base only
+ * for a relayed pane. The dashboard SPA is built once with a fixed base
+ * ({@link BUILD_BASE_PATH}, usually `''`), but the SAME bundle is also served
+ * through the pane relay at `/instance-pane/<capability>/` on the hub's own
+ * origin. There its root-relative calls (`/api`, `/assets`, the WebSocket) would
+ * escape the capability prefix and hit the hub instead of being relayed, so the
+ * base must be read from the URL the bundle was actually loaded at, not baked in.
+ *
+ * When this document's path is under the relay prefix, the runtime base is
+ * `/instance-pane/<capability>` (the first two segments); otherwise it is the
+ * build-time base. Computed once at module load from `window.location`.
+ */
+export function resolveRuntimeBasePath(
+  pathname: string = typeof window === 'undefined' ? '/' : window.location.pathname,
+  buildBase: string = BUILD_BASE_PATH,
+): string {
+  if (pathname.startsWith(PANE_RELAY_PREFIX)) {
+    const capability = pathname.slice(PANE_RELAY_PREFIX.length).split('/', 1)[0]
+    if (capability) return `${PANE_RELAY_PREFIX}${capability}`.replace(/\/$/, '')
+  }
+  return buildBase
+}
+
+/**
+ * The effective base path: the runtime base for a relayed pane, else the
+ * build-time base. Every base-path helper and the boot shims read this, so the
+ * relayed pane and the stock dashboard share one value.
+ */
+export const BASE_PATH: string = resolveRuntimeBasePath()
+
+/**
+ * Whether THIS document is a relayed pane: it was loaded under the pane relay's
+ * `/instance-pane/<capability>/` prefix, on the hub's origin and inside the relay's
+ * opaque sandbox. Read from {@link BASE_PATH}, which is the same signal the
+ * request shims use, so there is one definition of "relayed".
+ */
+export function isRelayedPane(base: string = BASE_PATH): boolean {
+  return base.startsWith(PANE_RELAY_PREFIX.replace(/\/$/, '') + '/')
+}
+
+/**
+ * The base a FRAME DOCUMENT (a widget, an artifact, an MCP App page) may name.
+ * In a relayed pane the runtime base is `/instance-pane/<capability>`, a live
+ * bearer credential, and a document written from model content must never carry
+ * it (its script could read and send it). There the build's own base is used:
+ * the URL then points at the hub's own static path, served without the pane
+ * capability. Everywhere else it is the runtime base.
+ */
+export function frameDocumentBase(base: string = BASE_PATH, buildBase: string = BUILD_BASE_PATH): string {
+  return isRelayedPane(base) ? buildBase : base
+}
+
+/**
+ * *html* with every occurrence of the relayed pane's base replaced by the
+ * build base ({@link frameDocumentBase}): the last line before a frame document
+ * leaves the pane, so no builder that used the runtime base can leak it.
+ */
+export function withoutPaneBase(html: string, base: string = BASE_PATH, buildBase: string = BUILD_BASE_PATH): string {
+  return isRelayedPane(base) ? html.split(base).join(buildBase) : html
+}
 
 /** Turn Vite's `BASE_URL` (`/` or `/a/b/`) into the `/a/b` form, `''` for root. */
 export function toBasePath(baseUrl: string | undefined): string {

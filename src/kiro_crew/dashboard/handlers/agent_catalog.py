@@ -50,6 +50,7 @@ from kiro_crew.dashboard.handlers.source_providers import (
     is_host_owner_dashboard_request,
     is_owner_dashboard_request,
 )
+from kiro_crew.dashboard.instance_pane_marker import relayed_by_pane
 from kiro_crew.dashboard.slot_ownership import deny_app_slot_access, slot_not_found
 from kiro_crew.executors import discovery_executor
 from kiro_crew.members import is_member_session_key
@@ -314,7 +315,9 @@ async def api_agent_catalog(request: web.Request) -> web.Response:
         )
     # Unmasked values are the machine owner's alone: a Shared Crew teammate clears
     # the owner gate above but reads masked, as every redaction seam treats them.
-    redact = not (owner and is_host_owner_dashboard_request(request))
+    redact = not (
+        owner and is_host_owner_dashboard_request(request) and not relayed_by_pane(request)
+    )
     # Single flight (see crew_board_flight): reads that arrive together share one
     # build that started after each of them arrived; nothing is kept afterwards, so
     # a read still sees every change made before it. The key holds everything the

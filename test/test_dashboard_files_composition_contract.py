@@ -457,6 +457,7 @@ _IMPORTED_BY_NAME = {
     "is_host_owner_dashboard_request": "kiro_crew.dashboard.handlers.source_providers",
     "owner_view_for_request": "kiro_crew.dashboard.handlers.source_providers",
     "publish_session_card_chips_now": "kiro_crew.dashboard.handlers.source_providers",
+    "relayed_by_pane": "kiro_crew.dashboard.instance_pane_marker",
     "is_tracked_channel": "kiro_crew.slack.handler",
     "surface": "kiro_crew.slack.code_channels",
     "active_binding": "kiro_crew.slack.code_channels.binding",

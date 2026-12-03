@@ -306,8 +306,10 @@ def _caller_is_owner(request: web.Request) -> bool:
     from kiro_crew.dashboard.handlers.source_providers import (  # lazy: import cycle
         is_host_owner_dashboard_request,
     )
+    from kiro_crew.dashboard.instance_pane_marker import relayed_by_pane
 
-    return bool(is_host_owner_dashboard_request(request))
+    # A request the pane relay forwarded is scanned too.
+    return bool(is_host_owner_dashboard_request(request) and not relayed_by_pane(request))
 
 
 async def api_outbox_download(request: web.Request) -> web.StreamResponse:
