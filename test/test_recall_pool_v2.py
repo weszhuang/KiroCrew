@@ -91,6 +91,8 @@ def alice(home: Path):
 @pytest.fixture
 def on(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(rp2, "ENABLED", True)
+    # A real child starts whatever the host has free, as the stub pools do.
+    monkeypatch.setattr(rp2.recall_pool, "_free_memory_mb", _ROOMY)
     yield
     rp2.shutdown()
 
@@ -415,8 +417,14 @@ class TestColdAndLost:
             assert _call(tier) == {"from": "gateway"}
             assert calls == ["q", "q"]
             assert pool.counts()["starting"] == 1
+            assert _until(lambda: pool._warming)
+            warming = list(pool._warming)
         finally:
             pool.close()
+        # Closing stops a child that is still warming up, and its slot comes back.
+        for conn in warming:
+            assert conn.proc.wait(timeout=30) is not None
+        assert _until(lambda: pool.counts()["starting"] == 0 and rp2._budget.used == 0)
 
     def test_a_store_recalled_once_starts_no_process(self, tmp_path, monkeypatch) -> None:
         clock = [1000.0]

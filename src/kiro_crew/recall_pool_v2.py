@@ -200,6 +200,8 @@ class StorePool:
         self._closed = False
         self._recalls: deque[float] = deque(maxlen=256)
         self._reaper: threading.Thread | None = None
+        #: Children still warming up, so close() can stop them too.
+        self._warming: set[_Conn] = set()
         self.spawns = 0
 
     # sizing
@@ -283,6 +285,12 @@ class StorePool:
                 env=self._env,
                 free_memory_mb=self._free_memory_mb,
             )
+            with self._cond:
+                closed = self._closed
+                if not closed:
+                    self._warming.add(conn)
+            if closed:
+                raise ChildUnavailable("the pool closed while the child started")
             frame = recall_pool.exchange(
                 conn, self._warm_job(), 0, timeout=WARM_TIMEOUT_SECS, serve={}
             )
@@ -290,6 +298,8 @@ class StorePool:
                 raise ChildUnavailable(str(frame.get("message") or "warm-up failed"))
         except Exception as exc:  # noqa: BLE001 - any failure hands the slot back
             if conn is not None:
+                with self._cond:
+                    self._warming.discard(conn)
                 conn.close()
             _budget.give()
             with self._cond:
@@ -299,6 +309,7 @@ class StorePool:
             return
         child = _Child(conn)
         with self._cond:
+            self._warming.discard(conn)
             self._starting -= 1
             if not self._closed:
                 self.spawns += 1
@@ -461,11 +472,15 @@ class StorePool:
         with self._cond:
             self._closed = True
             children = [*self._idle, *self._busy]
+            warming = list(self._warming)
             self._idle = []
             self._busy = set()
             self._cond.notify_all()
         for child in children:
             child.close()
+        # A warming child's own thread hands its slot back when its warm-up fails.
+        for conn in warming:
+            conn.close()
         _forget(self)
 
 
