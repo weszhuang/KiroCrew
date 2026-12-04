@@ -889,6 +889,10 @@ Two habits belong to the same concern:
 - **Subscribe narrowly.** A selector returning a whole map re-renders its
   component on any write to any member; pass `shallowEqual` when the component
   only reads members out of it, as the sidebar does for `slotStatusDetail`.
+  Subscribe in the component that draws the value, not in the container that
+  hosts it: a container's render re-renders every child it keeps mounted (the
+  side panel's activity views and launcher badges hold the sub-agent map and
+  tool log, not the panel).
 - **Don't re-rank a list on mid-turn activity.** An ordering key should move on
   settled events only, or rows swap under the pointer while several sessions work.
 
