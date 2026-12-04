@@ -55,6 +55,9 @@ def _get_hook_store(state: DashboardState):
 
         state._hook_store = ScriptHookStore()
         set_global_hook_store(state._hook_store)
+        from kiro_crew.dashboard.handlers._shared import install_hook_scope_projects
+
+        install_hook_scope_projects(state)
     return state._hook_store
 
 
@@ -108,7 +111,30 @@ async def api_hooks(request: web.Request) -> web.Response:
     if denied is not None:
         return denied
     store = _get_hook_store(request.app["state"])
-    return web.json_response({"hooks": [h.to_dict() for h in store.list_all()]})
+    bots = await asyncio.to_thread(_scope_bots)
+    return web.json_response({"hooks": [h.to_dict() for h in store.list_all()], "bots": bots})
+
+
+def _scope_bots() -> list[dict[str, str]]:
+    """The bots a hook can be scoped to: ``{id, name}``, id the bot's ``member_id``.
+
+    Blocking (config read). A bot whose config cannot be read is left out; the
+    list only feeds the Hooks form's picker and a scoped row's label.
+    """
+    from kiro_crew.agent_files import member_label
+    from kiro_crew.config import KiroCrewConfig
+
+    try:
+        agents = KiroCrewConfig.load().agents
+    except Exception:  # noqa: BLE001 - no picker entries rather than no hooks page
+        logger.warning("hooks: bot list for the scope picker could not be read", exc_info=True)
+        return []
+    out = []
+    for name, agent in agents.items():
+        member_id = str(getattr(agent, "member_id", "") or "")
+        if member_id:
+            out.append({"id": member_id, "name": member_label(name, agent)})
+    return out
 
 
 class _StoreUnavailable(Exception):

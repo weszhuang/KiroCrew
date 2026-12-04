@@ -457,6 +457,9 @@ from conftest_resets_gh_pr import (  # noqa: E402,F401 -- bound for pytest and i
 from conftest_resets_history_archive import (  # noqa: E402,F401 -- bound for pytest and importers
     _reset_history_archive_segment_memo,
 )
+from conftest_resets_hook_scope import (  # noqa: E402,F401 -- bound for pytest and importers
+    _forget_hook_scope_projects,
+)
 from conftest_resets_host_grants import (  # noqa: E402,F401 -- bound for pytest and importers
     _fresh_frozen_host_grants_warning,
 )

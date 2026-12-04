@@ -212,6 +212,93 @@ def requesting_slot_project(state: DashboardState, session_key: str = "") -> Pat
     return _slot_project(slot)
 
 
+def _effective_key_slot_project(state: DashboardState, session_key: str) -> Path | None:
+    """The project of the slot whose effective session key IS *session_key*.
+
+    A chat linked to a channel thread runs its turns under the channel's session key,
+    which the slot table does not index by; this finds that one slot, and no other.
+    """
+    if not session_key:
+        return None
+    from kiro_crew.dashboard.chat_utils import effective_session_key
+
+    for slot in list((getattr(state, "_slots", {}) or {}).values()):
+        try:
+            if effective_session_key(slot) == session_key:
+                return _slot_project(slot)
+        except Exception:  # noqa: BLE001 - a slot-like object without a key is not this session
+            continue
+    return None
+
+
+#: Deepest chain of sub-agents and task runs :func:`_root_chat_key` follows to a chat.
+_SUBAGENT_PARENT_DEPTH = 16
+
+
+def _started_from(state: DashboardState, key: str) -> str | None:
+    """The key *key* was started from, ``""`` when that is unknown, or ``None`` when
+    *key* is a chat of its own.
+
+    A sub-agent (``subagent:<id>``) names its parent in its live record, or, once
+    that record was evicted, in its persisted state. A task step or run
+    (``taskrunner:<id>[:...]``) names the session that started the run. Reads
+    ``state.json``, so it runs where :func:`kiro_crew.hook_scope.scope_of` runs: off
+    the event loop.
+    """
+    if key.startswith("subagent:"):
+        agent_id = key.removeprefix("subagent:")
+        agents = getattr(getattr(state, "subagents", None), "_agents", None) or {}
+        info = agents.get(agent_id)
+        if info is not None:
+            parent = getattr(info, "parent_session_key", "")
+        else:
+            from kiro_crew.subagent_persistence import read_state
+
+            parent = (read_state(agent_id) or {}).get("parent_session", "")
+        return parent if isinstance(parent, str) else ""
+    if key.startswith("taskrunner:"):
+        parts = key.split(":")
+        # ``taskrunner:<id>:task<n>``, ``taskrunner:<id>:runtime``, ``taskrunner:run:<id>``.
+        run_id = parts[2] if len(parts) > 2 and parts[1] == "run" else parts[1]
+        runner = getattr(state, "task_runner", None)
+        origin = (getattr(runner, "_run_session_keys", None) or {}).get(run_id, "")
+        return origin if isinstance(origin, str) else ""
+    return None
+
+
+def _root_chat_key(state: DashboardState, session_key: str) -> str:
+    """The chat *session_key* was started from, through nested sub-agents and task runs.
+
+    Any other key is its own chat. A chain that does not reach a chat within
+    :data:`_SUBAGENT_PARENT_DEPTH` hops answers ``""``: no chat, so no project.
+    """
+    key = session_key
+    for _ in range(_SUBAGENT_PARENT_DEPTH):
+        parent = _started_from(state, key)
+        if parent is None:
+            return key
+        key = parent
+    return key if _started_from(state, key) is None else ""
+
+
+def install_hook_scope_projects(state: DashboardState) -> None:
+    """Let a folder-scoped hook read the project each chat is bound to.
+
+    The hook runner sits below the dashboard, so the dashboard hands it this
+    lookup once at startup (:func:`kiro_crew.hook_scope.set_project_resolver`).
+    """
+    from kiro_crew.hook_scope import set_project_resolver
+
+    def _project(session_key: str) -> str | None:
+        session_key = _root_chat_key(state, session_key)
+        project = requesting_slot_project(state, session_key)
+        if project is None:
+            project = _effective_key_slot_project(state, session_key)
+        return str(project) if project is not None else None
+
+    set_project_resolver(_project, root=lambda key: _root_chat_key(state, key))
+
+
 def session_project_for_spawn_gate(state: DashboardState, session_key: str) -> list[Path]:
     """Every project directory *session_key*'s own kiro-cli may be running in.
 

@@ -1510,6 +1510,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _UNSENT_AUTHORED,
         _get_hook_store,
         _mutate_hook_store,
+        _scope_bots,
         _store_failure_guard,
         _store_unavailable_response,
         _StoreUnavailable,
