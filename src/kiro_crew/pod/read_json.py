@@ -110,11 +110,18 @@ def pin(cfg: PodConfig, name: str) -> dict[str, str | None]:
         return {"pin": PIN_ABSENT, "checkout": None}
     except (OSError, ValueError, rt.PodError):
         return {"pin": PIN_UNREADABLE, "checkout": None}
-    checkout = values.get("CHECKOUT", "").strip()
+    # Taken as the parser left it, which is what boot and ``resolve_checkout`` read: a
+    # quoted path keeps a space it ends in.
+    checkout = values.get("CHECKOUT", "")
     if not checkout:
         return {"pin": PIN_UNSET, "checkout": None}
-    # Expanded as boot expands it, the spelling ``pod restart --json`` prints.
-    return {"pin": PIN_PINNED, "checkout": str(Path(checkout).expanduser())}
+    try:
+        # Expanded as boot expands it, the spelling ``pod restart --json`` prints. A
+        # ``~user`` naming no account cannot be expanded, so it names no checkout.
+        expanded = str(Path(checkout).expanduser())
+    except (RuntimeError, ValueError):
+        return {"pin": PIN_UNREADABLE, "checkout": None}
+    return {"pin": PIN_PINNED, "checkout": expanded}
 
 
 def build(cfg: PodConfig, name: str, pinned: dict[str, str | None]) -> dict[str, Any] | None:
@@ -131,12 +138,15 @@ def build(cfg: PodConfig, name: str, pinned: dict[str, str | None]) -> dict[str,
     """
     if pinned["pin"] == PIN_UNREADABLE:
         return None
-    checkout: Path | None = None
-    if pinned["checkout"]:
-        candidate = Path(pinned["checkout"])
-        if candidate.is_dir():
-            checkout = candidate
+    # Every probe is inside the handler: the pin comes from an agent-writable directory,
+    # so a path that cannot be searched or stated is a ``None``, never a traceback in
+    # place of the document.
     try:
+        checkout: Path | None = None
+        if pinned["checkout"]:
+            candidate = Path(pinned["checkout"])
+            if candidate.is_dir():
+                checkout = candidate
         if checkout is None:
             checkout = rt.resolve_checkout(cfg, name, cwd=Path.cwd(), use_pin=False)
         return {
@@ -145,5 +155,5 @@ def build(cfg: PodConfig, name: str, pinned: dict[str, str | None]) -> dict[str,
             "venv_present": prov.has_venv(checkout, require_stamp=False),
             "dist": prov.has_dist(checkout),
         }
-    except (OSError, rt.PodError):
+    except (OSError, RuntimeError, ValueError, rt.PodError):
         return None

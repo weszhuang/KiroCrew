@@ -12571,15 +12571,18 @@ file (`FileNotFoundError`); `unset` for an env file with no `CHECKOUT`;
 points, inside the pods directory too, refused by the open itself
 (`platform_compat.open_file_no_reparse` at the name, `O_NOFOLLOW` on POSIX, nonblocking
 so a FIFO cannot hang it), a descriptor that is not a regular file or has more than one
-link, a file over 64 KiB, any other open or read error and a file that does not decode.
+link, a file over 64 KiB, any other open or read error, a file that does not decode and
+a `CHECKOUT` that cannot be expanded (a `~user` naming no account). The value is taken as
+the env-file parser leaves it, as boot reads it, so a quoted path keeps a space it ends in.
 A pod name has no separator, so the name is the only component below the pods
 directory. An `unreadable` pin names no
 checkout, gives `build: null` (no checkout is guessed past it) and writes one SEL row,
 operation `pod.status`, outcome `denied`, resources `name=<pod>`, error
 `checkout pin unreadable`. The `build` lookup takes the strictly read pin while it names a
 directory and otherwise resolves the name with `resolve_checkout(..., use_pin=False)`, so
-the fail-open `read_env_file` never stands in for it; no checkout, or a probe that raises,
-is `null`. The text form of `pod status` is unchanged and reads no pin. Orphaned pod homes
+the fail-open `read_env_file` never stands in for it; no checkout, or any probe that raises
+(a pinned path the CLI cannot search or stat included), is `null`, so the document is
+always printed. The text form of `pod status` is unchanged and reads no pin. Orphaned pod homes
 stay `pod prune --dry-run --json`'s, and every lifecycle verb (`up`, `down`, `restart`,
 `token`, `api`, `provision`) keeps its own checks.
 

@@ -183,6 +183,32 @@ class TestPin:
         assert read_json.pin(plane, "demo")["pin"] == read_json.PIN_PINNED
         assert seen == [(str(plane.env_file("demo")), {"nonblocking": True, "links_only": True})]
 
+    def test_a_quoted_checkout_keeps_a_space_it_ends_in(
+        self, plane: PodConfig, tmp_path: Path
+    ) -> None:
+        """The value as the parser leaves it, which is what boot reads."""
+        checkout = f"{tmp_path / 'demo'} "
+        rt.write_env_file(plane, "demo", {"CHECKOUT": checkout})
+        assert read_json.pin(plane, "demo") == {
+            "pin": read_json.PIN_PINNED,
+            "checkout": checkout,
+        }
+
+    def test_a_checkout_that_cannot_be_expanded_is_unreadable(
+        self, plane: PodConfig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A ``~user`` naming no account raises from ``expanduser``; it names no checkout."""
+        rt.write_env_file(plane, "demo", {"CHECKOUT": "~no-such-account/x"})
+
+        def _no_home(self: Path) -> Path:
+            raise RuntimeError("Could not determine home directory.")
+
+        monkeypatch.setattr(read_json.Path, "expanduser", _no_home)
+        assert read_json.pin(plane, "demo") == {
+            "pin": read_json.PIN_UNREADABLE,
+            "checkout": None,
+        }
+
 
 class TestBuild:
     def test_the_pinned_checkout_reports_its_venv_and_dist(
@@ -236,6 +262,27 @@ class TestBuild:
             "venv_present": False,
             "dist": False,
         }
+
+    def test_a_pinned_checkout_that_cannot_be_stated_prints_the_document(
+        self, plane: PodConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, audits
+    ) -> None:
+        """A pin under a folder the CLI cannot search is ``build: null``, not a traceback."""
+        unsearchable = tmp_path / "locked" / "demo"
+        rt.write_env_file(plane, "demo", {"CHECKOUT": str(unsearchable)})
+        real_is_dir = Path.is_dir
+
+        def _is_dir(self: Path) -> bool:
+            if self == unsearchable:
+                raise PermissionError(13, "Permission denied", str(self))
+            return real_is_dir(self)
+
+        monkeypatch.setattr(read_json.Path, "is_dir", _is_dir)
+        row = _status(plane, capsys)
+        assert (row["pin"], row["checkout"], row["build"]) == (
+            read_json.PIN_PINNED,
+            str(unsearchable),
+            None,
+        )
 
     def test_no_checkout_is_null(self, plane: PodConfig, capsys, audits) -> None:
         assert _status(plane, capsys, name="nowhere")["build"] is None
