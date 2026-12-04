@@ -269,6 +269,8 @@ const EMBED_EDITOR_TYPO = 'px-3 py-2 mc-message-font-text border'
 interface ChatSlotData {
   messages?: ChatMessage[]
   running?: boolean
+  /** Shared Crew: the turn still waits in fair admission and has not started. */
+  admission_queued?: boolean
   /** A stop is in flight (the slot's `_stopping`). */
   stopping?: boolean
   /** The stop machine's phase; drives Stop's escalation. */
@@ -1494,6 +1496,7 @@ function ChatEmbed({
             belowRows: (
               <ChatFooter
                 running={running}
+                admissionQueued={!!shown?.admission_queued}
                 stopping={shown?.stopping ?? false}
                 stopState={stopState}
                 state={running ? 'streaming' : ''}

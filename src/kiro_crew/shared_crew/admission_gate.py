@@ -356,6 +356,7 @@ class AdmissionService:
         self._slice_lock = asyncio.Lock()
         self._shutting_down: Callable[[], bool] = lambda: False
         self._parked_present: Callable[[str], bool] | None = None
+        self._kept_waiting: dict[str, Callable[[], bool]] = {}
         self._reconcile_listener: ReconcileListener | None = None
         self._queue_ids: OrderedDict[str, str] = OrderedDict()
         self._ended_unattached: OrderedDict[str, tuple[AcceptedWork, CancelHook | None]] = (

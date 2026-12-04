@@ -44,6 +44,27 @@ describe('queuedReason', () => {
     const generic = queuedReason(null, null)
     expect(new Set([personal, crew, generic]).size).toBe(3)
   })
+
+  it('shows the running count behind the wait when capacity has one', () => {
+    expect(queuedReason('principal_active_limit', capacity)).toBe('Waiting on your limit (2 of 2 running)')
+    expect(queuedReason('crew_active_limit', { ...capacity, limiting_scope: 'crew' })).toBe('Waiting on the Crew limit (8 of 8 running)')
+    expect(queuedReason('principal_active_limit', null)).toBe('Waiting on your limit')
+  })
+
+  it('never reports the reader\'s own limit for another person\'s queued message', () => {
+    const bare = { ...capacity, limiting_scope: null }
+    const crewRoom = { ...bare, crew: { ...bare.crew, active: 3 } }
+    expect(queuedReason(null, crewRoom, false)).toBe('Waiting')
+    expect(queuedReason('principal_active_limit', capacity, false)).toBe('Waiting')
+    expect(queuedReason(null, bare, false)).toBe('Waiting on the Crew limit (8 of 8 running)')
+  })
+
+  it('names the full scope when the queued record carries no reason', () => {
+    const bare = { ...capacity, limiting_scope: null }
+    expect(queuedReason(null, bare)).toBe('Waiting on your limit (2 of 2 running)')
+    const crewFull = { ...bare, principal: { ...bare.principal, active: 1 } }
+    expect(queuedReason(null, crewFull)).toBe('Waiting on the Crew limit (8 of 8 running)')
+  })
 })
 
 describe('operation transitions', () => {

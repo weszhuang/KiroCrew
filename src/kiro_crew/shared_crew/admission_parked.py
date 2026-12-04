@@ -12,7 +12,9 @@ started ends that work here, so it never keeps a slot.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -196,7 +198,50 @@ async def sweep_parked(service: AdmissionService, at: float) -> int:
         else:
             await service._end(live, S.EXPIRED, reason=ReasonCode.QUEUE_EXPIRED)
         ended += 1
+    renew_kept_waiting(service, at)
     return ended
+
+
+@contextlib.contextmanager
+def keep_waiting(
+    service: AdmissionService | None, work_id: str, still_wanted: Callable[[], bool]
+) -> Iterator[None]:
+    """While the block runs, queued work *work_id* waits past its expiry as long as
+    *still_wanted()* says its sender still waits for it (a chat that is still open).
+
+    The queue expiry is then a check-in, as for a parked message: the work starts
+    when capacity frees, or ends when the sender leaves or stops it.
+    """
+    if service is None or not work_id:
+        yield
+        return
+    service._kept_waiting[work_id] = still_wanted
+    try:
+        yield
+    finally:
+        if service._kept_waiting.get(work_id) is still_wanted:
+            del service._kept_waiting[work_id]
+
+
+#: How far ahead of its expiry a kept-waiting ticket is renewed. The ticker runs
+#: about once a second; a promotion or start-time revalidation between ticks reads
+#: the expiry itself, so renewing only once it has passed would leave a gap in
+#: which freed capacity expires the turn instead of starting it.
+RENEW_AHEAD_SECONDS = 5.0
+
+
+def renew_kept_waiting(service: AdmissionService, at: float) -> None:
+    """Push back the expiry of each nearly due queued ticket whose sender still waits."""
+    for ticket in service._scheduler.queued_tickets():
+        check = service._kept_waiting.get(ticket.work_id)
+        if check is None or ticket.expires_at > at + RENEW_AHEAD_SECONDS:
+            continue
+        try:
+            wanted = bool(check())
+        except Exception:  # noqa: BLE001 -- unknown keeps the default expiry
+            wanted = False
+        if wanted:
+            ticket.expires_at = at + service._limits.queue_expiry_seconds
 
 
 __all__ = [
@@ -204,6 +249,8 @@ __all__ = [
     "PERSON_STOPS",
     "cancelled_parked",
     "end_unstarted",
+    "keep_waiting",
+    "renew_kept_waiting",
     "settle_followers",
     "stop_late_start",
 ]

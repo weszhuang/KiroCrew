@@ -348,7 +348,7 @@ export function buildCommandCenter(source: CommandCenterSources, now = Date.now(
   // message waits to run; those slot flags keep the session running.
   const nodes: RunNode[] = slots.map((s, index) => ({
     id: `session:${s.key}`, kind: 'session', ref: s.key, slot: s.key, title: s.title && !isUntitledSession(s) ? s.title : '', ordinal: index + 1,
-    state: s.needs_input || s.pending_approval || (crewWaiting[s.key] ?? 0) > 0 || mateWaiting[s.key] ? 'needs_input' : s.running || s.subagents_running || readyQueueDepth(s) > 0 ? 'running' : 'idle',
+    state: s.needs_input || s.pending_approval || (crewWaiting[s.key] ?? 0) > 0 || mateWaiting[s.key] ? 'needs_input' : s.running && s.admission_queued && !s.subagents_running ? 'waiting' : s.running || s.subagents_running || readyQueueDepth(s) > 0 ? 'running' : 'idle',
     detail: s.todo?.current || undefined,
   }))
   const agentIds = new Set<string>()

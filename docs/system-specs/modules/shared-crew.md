@@ -1540,8 +1540,16 @@ Starvation bound: with `P` principals holding eligible queued work, a continuous
 eligible principal is admitted within `(P - 1) * (quantum + max_weight - 1)`
 admissions of others, which is `P - 1` with the defaults. Every admitted root ends
 within its run deadline, so the wall-clock wait is at most
-`ceil(P / crew_active)` root deadlines; work that would wait past `queue_expiry`
-expires `queue_expired`, reported, never hidden.
+`ceil(P / crew_active)` root deadlines. A person's own dashboard turn queued while its chat
+is open treats `queue_expiry` as a check-in, as a parked message does
+(`admission_parked.keep_waiting`): its expiry moves on while `slot_is_live` holds, so
+it starts when capacity frees or ends when its chat closes or a Stop cancels it. Other
+queued work (a channel reply, an agent-started or automation turn, a turn whose chat
+closed) that would wait past
+`queue_expiry` expires `queue_expired`, reported, never hidden. While a chat turn waits
+the slot reports `admission_queued`: the queued message shows what it waits on with the
+live running count, and the chat shows no working indicator, run clock or sidebar
+"Thinking" for it.
 
 Who is charged. The initiator, read from `request[ACTOR_REQUEST_KEY]`
 (`admission_gate.actor_budget`); never the session creator. The owner's local token

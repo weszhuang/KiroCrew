@@ -433,6 +433,20 @@ async def gate_turn(
         stop_count=(
             None if kwargs.get("_agent_started") is True else session_stop_count(state, slot)
         ),
+        keep_waiting=_person_dashboard_turn(kwargs),
+    )
+
+
+def _person_dashboard_turn(kwargs: Mapping[str, Any]) -> bool:
+    """Whether a gated turn is a person's own dashboard turn, which waits while its chat is open.
+
+    A channel reply, an agent-started turn and automation keep the plain queue expiry.
+    """
+    return (
+        (kwargs.get("_turn_actor") or "") in _PERSON_ACTORS
+        and kwargs.get("_synthetic_payload") is not True
+        and kwargs.get("_agent_started") is not True
+        and kwargs.get("_directive_channel_origin") is not True
     )
 
 

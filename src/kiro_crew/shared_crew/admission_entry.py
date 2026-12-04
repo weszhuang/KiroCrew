@@ -16,6 +16,7 @@ import logging
 from typing import Any, Callable, Coroutine, Mapping
 
 from kiro_crew.shared_crew import admission_gate as _gate
+from kiro_crew.shared_crew import admission_parked as _parked
 from kiro_crew.shared_crew.admission import (
     TASKQ_STATE_MAP,
     AcceptedWork,
@@ -419,6 +420,7 @@ async def admitted_chat_turn(
     on_ended: Callable[[], Any],
     stop_count: Callable[[], int] | None = None,
     stoppable: bool = False,
+    keep_waiting: bool = False,
 ) -> Any:
     """Run a dispatched chat turn through its admission: wait, revalidate, run.
 
@@ -428,7 +430,8 @@ async def admitted_chat_turn(
     Stop (:func:`cancel_waiting_send`). Right before the turn runs the slot must
     still be live and *stop_count* (the Stop count of the session the turn runs
     on) must not have grown since the wait began; either ends the work unstarted.
-    Only growth is a Stop: teardown resets the count.
+    Only growth is a Stop: teardown resets the count. A *keep_waiting* turn (a
+    person's own dashboard turn) waits past the queue expiry while *still_live*.
     """
     mark_admission_pending(slot_key, True)
     if stoppable:
@@ -446,8 +449,11 @@ async def admitted_chat_turn(
         stopped = stop_count is not None and stop_count() > stops_before
         return None if still_live() and not stopped else ReasonCode.CANCELLED_BY_USER
 
+    work_id = admission.work.work_id if keep_waiting and admission.work is not None else ""
     try:
-        return await admission.run(turn, revalidate=_revalidate)
+        # A person's dashboard turn waits for capacity as long as its chat is open.
+        with _parked.keep_waiting(admission.service, work_id, still_live):
+            return await admission.run(turn, revalidate=_revalidate)
     except _gate.AdmissionEnded as ended:
         logger.info(
             "shared crew: turn %s ended before it ran (%s, %s)",
@@ -486,6 +492,7 @@ def admitted_or_direct(
         on_ended=on_ended,
         stop_count=stop_count,
         stoppable=True,
+        keep_waiting=True,
     )
 
 

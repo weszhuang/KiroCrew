@@ -159,7 +159,7 @@ describe('queued send on its bubble', () => {
     workRead.mockResolvedValue({ items: [work({ reason: 'principal_active_limit' })] } as never)
     mount(<QueuedSendLabel slotKey="s1" />)
     expect(await screen.findByText('Queued')).toBeInTheDocument()
-    await waitFor(() => expect(screen.getByText('Queued').closest('[title]')?.getAttribute('title')).toBe('Waiting on your limit'))
+    await waitFor(() => expect(screen.getByTestId('queued-send-why')).toHaveTextContent('Waiting on your limit'))
     expect(screen.getByRole('button', { name: 'Cancel this queued message' })).toBeInTheDocument()
   })
 

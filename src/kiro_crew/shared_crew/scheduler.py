@@ -296,6 +296,10 @@ class FairScheduler:
         with self._lock:
             return tuple(sorted(self._parked.values(), key=lambda t: t.seq))
 
+    def queued_tickets(self) -> tuple[Ticket, ...]:
+        with self._lock:
+            return tuple(sorted(self._queued.values(), key=lambda t: t.seq))
+
     # -- reads --------------------------------------------------------------
 
     def is_active(self, work_id: str) -> bool:
