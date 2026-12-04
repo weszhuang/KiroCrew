@@ -370,17 +370,37 @@ def test_display_blocks_pass(granted, rows) -> None:
         {
             "type": "section",
             "text": {"type": "mrkdwn", "text": "*INV-7* firing"},
-            "accessory": {
-                "type": "image",
-                "image_url": "https://example.test/i.png",
-                "alt_text": "x",
-            },
+            "fields": [{"type": "mrkdwn", "text": "cloudwatch"}],
         },
         {"type": "context", "elements": [{"type": "mrkdwn", "text": "cloudwatch"}]},
         {"type": "divider"},
     ]
     assert _run(_sdk(_State(client)).post(CHANNEL, "INV-7", blocks=blocks)) == TS
     assert client.calls[0][0] == "post_blocks"
+
+
+@pytest.mark.parametrize(
+    "blocks",
+    [
+        [{"type": "image", "image_url": "https://example.test/i.png", "alt_text": "x"}],
+        [
+            {
+                "type": "context",
+                "elements": [
+                    {"type": "image", "image_url": "https://example.test/i.png", "alt_text": "x"}
+                ],
+            }
+        ],
+    ],
+)
+def test_a_block_that_fetches_remote_media_is_refused_before_the_client(
+    granted, rows, blocks
+) -> None:
+    client = _Client()
+    assert _refused(_sdk(_State(client)).post(CHANNEL, "INV-7", blocks=blocks)) == (
+        slack.INVALID_ARGUMENT
+    )
+    assert client.calls == [] and rows[-1]["outcome"] == "denied"
 
 
 def test_a_reply_goes_only_under_a_thread_the_app_started(granted, rows) -> None:

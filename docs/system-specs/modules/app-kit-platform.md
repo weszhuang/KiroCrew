@@ -15156,10 +15156,12 @@ timestamp shapes (`invalid_argument`).
 `mc_session_end_` and the rest), and check only that the clicker is the owner, not which
 message the button sat on. So a post or an edit whose blocks hold any object with an
 `action_id` or a `block_id`, or any `type` outside `slack_sdk.DISPLAY_TYPES` (display
-blocks `section`, `context`, `divider`, `header`, `image` and `rich_text`, the text
-objects, and the rich-text elements), is `invalid_argument`: a button, a menu, an input
-or an `actions` block on an app's message could otherwise run a gateway control under
-the owner's click.
+blocks `section`, `context`, `divider`, `header` and `rich_text`, the text objects, and
+the rich-text elements), is `invalid_argument`: a button, a menu, an input or an
+`actions` block on an app's message could otherwise run a gateway control under the
+owner's click. So is a tree that would make Slack fetch remote media
+(`slack.client.blocks_request_remote_media`, the check the gateway's client itself
+refuses on), so an image is refused with a denial row before the client is reached.
 
 **Every write is recorded.** One Security Event Log row per post, edit and link, caller
 `app:<name>`, source `app_context`, operation `slack_post`, `slack_update` or

@@ -2641,9 +2641,10 @@ Slack client raised. Only messages your app posted through `post` count as its o
 90 days and up to the newest 4,096; a message your app posted some other way is not one,
 so post a new one. Every post, edit and link writes one Security Event Log row under your
 app, a refusal as a denial. Text is at most 40,000 characters and blocks at most 50, and
-blocks hold display content only (`section`, `context`, `divider`, `header`, `image`,
-`rich_text` and their text): a button, a menu, an input, an `action_id` or a `block_id` is
-`"invalid_argument"`, since the Gateway, not your app, answers clicks in Slack.
+blocks hold display content only (`section`, `context`, `divider`, `header`, `rich_text`
+and their text): a button, a menu, an input, an `action_id`, a `block_id` or an image is
+`"invalid_argument"`, since the Gateway, not your app, answers clicks in Slack, and it
+never makes Slack fetch remote media.
 
 ### GitHub CLI (`ctx.github_cli`)
 

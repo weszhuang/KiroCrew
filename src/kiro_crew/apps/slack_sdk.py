@@ -32,6 +32,8 @@ the capability at install. So this seam (App Kit level 47):
   ``action_id`` or ``block_id`` is refused, because the gateway routes a Slack click to
   its own handlers by those ids, so a button on an app's message could run a gateway
   control under the owner's click.
+  Nor anything that makes Slack fetch remote media (an image), which the gateway's
+  client refuses too.
 * redacts everything it posts with the gateway's outbound pass (``ctx.scrub.outbound``),
   the text and every string in the blocks, on top of whatever the app did; a host whose
   redaction cannot compose posts nothing.
@@ -89,17 +91,17 @@ MAX_BLOCKS_BYTES = 64 * 1024
 #: The longest slot key :meth:`AppSlackSDK.link_thread` takes.
 MAX_SLOT_KEY_CHARS = 256
 
-#: The Block Kit types a message may carry: display blocks, text objects, images and
-#: rich text. Anything else (a button, a menu, an input, an ``actions`` block) is
-#: interactive and refused, since the gateway dispatches Slack clicks to its own
-#: handlers by id.
+#: The Block Kit types a message may carry: display blocks, text objects and rich text.
+#: Anything else (a button, a menu, an input, an ``actions`` block) is interactive and
+#: refused, since the gateway dispatches Slack clicks to its own handlers by id. No
+#: ``image``: the gateway's client refuses every block that makes Slack fetch remote
+#: media (``slack.client.blocks_request_remote_media``), and so does this seam.
 DISPLAY_TYPES = frozenset(
     {
         "section",
         "context",
         "divider",
         "header",
-        "image",
         "rich_text",
         "mrkdwn",
         "plain_text",
@@ -224,7 +226,12 @@ def _blocks_ok(blocks: Any) -> bool:
         size = len(json.dumps(blocks).encode("utf-8"))
     except (TypeError, ValueError, RecursionError):
         return False
-    return size <= MAX_BLOCKS_BYTES and _non_interactive(blocks)
+    if size > MAX_BLOCKS_BYTES or not _non_interactive(blocks):
+        return False
+    # Deferred: the client module loads the Slack SDK, which only a post with blocks needs.
+    from kiro_crew.slack.client import blocks_request_remote_media
+
+    return not blocks_request_remote_media(blocks)
 
 
 def _scrub(value: Any) -> Any:
@@ -361,7 +368,8 @@ class AppSlackSDK:
         *channel* must be a configured channel; *thread_ts*, when given, must be one of
         this app's own messages there, so a reply lands only under a thread the app
         started. *blocks* hold display types only (:data:`DISPLAY_TYPES`, no ``action_id``
-        or ``block_id``), so the message carries nothing a click runs. The text and every
+        or ``block_id``), so the message carries nothing a click runs, and nothing that
+        makes Slack fetch remote media. The text and every
         string in the blocks go through the gateway's outbound redaction first. The message is recorded as the app's own, so :meth:`update` and
         :meth:`link_thread` accept it. Raises :class:`AppSlackRefused` before anything is
         sent, :class:`AppSlackUnavailable` with no Slack connection, and what the Slack
