@@ -26,10 +26,15 @@ def _drop_buffered_recall_uses():
     """
     from kiro_crew import recall_pool_v2
 
-    recall_pool_v2.ENABLED = False
+    def fresh_pool_v2() -> None:
+        recall_pool_v2.ENABLED = False
+        recall_pool_v2._bound.clear()
+        recall_pool_v2._budget = recall_pool_v2._Budget()
+
+    fresh_pool_v2()
     yield
     recall_pool_v2.shutdown()
-    recall_pool_v2.ENABLED = False
+    fresh_pool_v2()
     recall_pool = sys.modules.get("kiro_crew.recall_pool")
     if recall_pool is None:
         return

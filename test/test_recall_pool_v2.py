@@ -25,7 +25,12 @@ from kiro_crew.memory_index import changelog
 from kiro_crew.memory_recall_filters import parse_filters
 from kiro_crew.vector_memory import open_member_database
 
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX pipes and signals")
+pytestmark = [
+    pytest.mark.skipif(sys.platform == "win32", reason="POSIX pipes and signals"),
+    # Every test here starts real child interpreters: one worker runs them in turn,
+    # so their cold starts never stack up on a shard.
+    pytest.mark.xdist_group("recall_pool_v2_children"),
+]
 
 _DIM = 8
 _ROOMY = lambda: 1e9  # noqa: E731
@@ -90,29 +95,23 @@ def on(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.fixture(autouse=True)
-def _small_pools(monkeypatch: pytest.MonkeyPatch):
-    """One child per wanted store and a fresh machine-wide count, for every test."""
-    monkeypatch.setattr(rp2, "START_CHILDREN", 1)
-    monkeypatch.setattr(rp2, "MAX_CHILDREN", 8)
-    monkeypatch.setattr(rp2, "_budget", rp2._Budget())
+def _small_pools(_floor_monkeypatch: pytest.MonkeyPatch):
+    """One child per wanted store and room for eight, for every test."""
+    _floor_monkeypatch.setattr(rp2, "START_CHILDREN", 1)
+    _floor_monkeypatch.setattr(rp2, "MAX_CHILDREN", 8)
 
 
 def _warm_pool(tier, name: str) -> rp2.StorePool:
     pool = rp2.pool_for(tier, name)
     assert pool is not None
     pool.grow(1)
-    done = threading.Event()
-
-    def ready() -> None:
-        while not done.is_set():
-            if pool.counts()["idle"]:
-                done.set()
-            else:
-                done.wait(0.05)
-
-    waiter = threading.Thread(target=ready, daemon=True)
-    waiter.start()
-    assert done.wait(120), f"no child became warm: {pool.counts()}"
+    # Half the suite's per-test timeout, so a child that cannot start fails here
+    # with its counts rather than at the watchdog.
+    assert _until(
+        lambda: pool.counts()["idle"] or (not pool.counts()["starting"] and pool._failures),
+        timeout=60.0,  # flake-ok: bounds a real child start, half the per-test timeout
+    ), f"no child became warm: {pool.counts()}"
+    assert pool.counts()["idle"], f"the child did not start: {pool.counts()}"
     return pool
 
 
@@ -389,7 +388,7 @@ def _until(predicate, timeout: float = 30.0) -> bool:
         while not deadline.is_set():
             if predicate():
                 return True
-            done.wait(0.02)
+            done.wait(0.02)  # flake-ok: poll interval of a bounded wait on another process
         return predicate()
     finally:
         timer.cancel()
@@ -521,7 +520,7 @@ class TestElastic:
             assert _until(lambda: len(pool.pids()) == 3), pool.counts()
             gate.write_text("go")
             for t in callers:
-                t.join(30)
+                t.join(30)  # flake-ok: bounds the callers, each released by the gate file
             assert results == [{"from": "child"}] * 3 and calls == []
             assert pool.counts()["idle"] == 3
             clock[0] += rp2.SHRINK_IDLE_SECS - 1
@@ -539,7 +538,9 @@ class TestElastic:
 
     def test_the_machine_cap_serves_the_busier_store_first(self, tmp_path, monkeypatch) -> None:
         monkeypatch.setattr(rp2, "MAX_CHILDREN", 1)
-        monkeypatch.setattr(rp2, "SHED_IDLE_SECS", 0.0)
+        monkeypatch.setattr(
+            rp2, "SHED_IDLE_SECS", 0.0
+        )  # flake-ok: zero makes any idle child sheddable, no wait involved
         quiet = _stub_pool(tmp_path / "a", monkeypatch, _ANSWER, name="member-a")
         busy = _stub_pool(tmp_path / "b", monkeypatch, _ANSWER, name="member-b")
         # Registered as pool_for would; close() takes each out again.
@@ -567,7 +568,9 @@ class TestElastic:
     ) -> None:
         monkeypatch.setattr(rp2, "MAX_CHILDREN", 1)
         if why == "about-as-busy":
-            monkeypatch.setattr(rp2, "SHED_IDLE_SECS", 0.0)
+            monkeypatch.setattr(
+                rp2, "SHED_IDLE_SECS", 0.0
+            )  # flake-ok: zero makes any idle child sheddable, no wait involved
         holder = _stub_pool(tmp_path / "a", monkeypatch, _ANSWER, name="member-a")
         other = _stub_pool(tmp_path / "b", monkeypatch, _ANSWER, name="member-b")
         rp2._pools[(holder.db_path, holder.store_name)] = holder
@@ -681,32 +684,21 @@ def test_answer_uses_the_child_and_never_the_gateway_threads(tmp_path, monkeypat
         pool.close()
 
 
-def test_a_busy_pool_leaves_the_gateway_time_before_the_route_deadline(
-    tmp_path, monkeypatch
-) -> None:
-    import time
+class TestRouteDeadline:
+    """The child attempt ends in time for the gateway to answer before the route's
+    deadline: the budgets the code asks for are asserted, never elapsed time."""
 
-    from kiro_crew.embeddings_settings import EmbeddingWork, embedding_work
+    def _in_child_with(self, tier, seconds_left: float):
+        import time
 
-    body = """
-    if job.get("kind") == "warm_v2":
-        send({"op": "result", "id": job["id"], "ok": True})
-    else:
-        time.sleep(60)
-    """
-    pool = _stub_pool(tmp_path, monkeypatch, body, ceiling=1)
-    tier, calls = _gateway_tier()
-    try:
-        pool.grow(1)
-        assert _until(lambda: pool.counts()["idle"] == 1)
-        holder = threading.Thread(target=_call, args=(tier,), daemon=True)
-        holder.start()
-        assert _until(lambda: pool.counts()["busy"] == 1)
-        # The route has 3.5 s left: the wait for the busy child ends at 0.5 s.
-        token = embedding_work.set(EmbeddingWork(deadline=time.monotonic() + 3.5))
+        from kiro_crew.embeddings_settings import EmbeddingWork, embedding_work
+
+        previous = embedding_work.get()
+        # The route's deadline, set the way the handler sets it.
+        due = time.monotonic() + seconds_left
+        embedding_work.set(EmbeddingWork(deadline=due))  # flake-ok: the handler's deadline
         try:
-            started = time.monotonic()
-            got = rp2.in_child(
+            return rp2.in_child(
                 tier,
                 "member-stub",
                 "q",
@@ -715,13 +707,38 @@ def test_a_busy_pool_leaves_the_gateway_time_before_the_route_deadline(
                 keep=None,
                 conversation_id="",
             )
-            waited = time.monotonic() - started
         finally:
-            embedding_work.reset(token)
-        assert got is None
-        assert waited < 2.0, waited
-    finally:
-        pool.close()
+            embedding_work.set(previous)
+
+    def test_the_wait_for_a_busy_child_ends_before_the_reserve(self, tmp_path, monkeypatch) -> None:
+        pool = _stub_pool(tmp_path, monkeypatch, _ANSWER)
+        tier, _calls = _gateway_tier()
+        asked: list[float] = []
+        monkeypatch.setattr(pool, "acquire", lambda wait: asked.append(wait) or None)
+        try:
+            assert self._in_child_with(tier, 3.5) is None
+            assert len(asked) == 1 and 0 <= asked[0] <= 3.5 - rp2.LOCAL_RESERVE_SECS
+        finally:
+            pool.close()
+
+    def test_a_child_job_ends_before_the_reserve(self, tmp_path, monkeypatch) -> None:
+        pool = _stub_pool(tmp_path, monkeypatch, _ANSWER)
+        tier, _calls = _gateway_tier()
+        child = object()
+        budgets: list[float] = []
+
+        def run(got, job, serve, timeout):
+            assert got is child
+            budgets.append(timeout)
+            raise rp2.ChildUnavailable("stalled")
+
+        monkeypatch.setattr(pool, "acquire", lambda wait: child)
+        monkeypatch.setattr(pool, "run", run)
+        try:
+            assert self._in_child_with(tier, 5.0) is None
+            assert len(budgets) == 1 and 0 < budgets[0] <= 5.0 - rp2.LOCAL_RESERVE_SECS
+        finally:
+            pool.close()
 
 
 class TestFollowerCatchUp:

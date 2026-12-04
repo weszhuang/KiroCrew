@@ -385,15 +385,20 @@ class StorePool:
             # Waiters re-check: with no live child left they go to the gateway.
             self._cond.notify_all()
 
-    def run(self, child: _Child, job: dict[str, Any], serve: dict[str, Callable]) -> dict[str, Any]:
-        """Run *job* on *child*; raises :class:`ChildUnavailable` when it did not finish."""
+    def run(
+        self,
+        child: _Child,
+        job: dict[str, Any],
+        serve: dict[str, Callable],
+        timeout: float = JOB_TIMEOUT_SECS,
+    ) -> dict[str, Any]:
+        """Run *job* on *child* within *timeout*; raises :class:`ChildUnavailable`
+        when it did not finish (a child past it is stopped)."""
         with self._cond:
             self._next_id += 1
             job_id = self._next_id
         try:
-            frame = recall_pool.exchange(
-                child.conn, job, job_id, timeout=JOB_TIMEOUT_SECS, serve=serve
-            )
+            frame = recall_pool.exchange(child.conn, job, job_id, timeout=timeout, serve=serve)
         except BaseException:
             self.release(child, "lost")
             raise
@@ -676,8 +681,13 @@ def in_child(
     serve: dict[str, Callable] = {"embed": recall_pool._serve_embed(tier)}
     if keep is not None:
         serve["keep"] = _serve_keep(keep)
+    budget = JOB_TIMEOUT_SECS
+    if work is not None:
+        # The whole child attempt, hook round trips included, ends in time for the
+        # gateway to answer before the route's deadline.
+        budget = max(0.1, min(budget, work.deadline - time.monotonic() - LOCAL_RESERVE_SECS))
     try:
-        frame = pool.run(child, job, serve)
+        frame = pool.run(child, job, serve, timeout=budget)
     except ChildUnavailable as exc:
         logger.warning("A recall child was lost (%s); answering in the gateway", exc)
         return None
