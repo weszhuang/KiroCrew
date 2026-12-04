@@ -3,7 +3,7 @@
  * with the shape type, the fill and colour, the outline and its weight, and delete.
  */
 
-import { AlignCenter, AlignLeft, AlignRight, Ban, Bold, ChevronDown, Circle, Diamond, Ellipsis, Menu as LinesIcon, Slash, Square, SquareDashed, SquareSlash, StickyNote, Strikethrough, Trash2 } from 'lucide-react'
+import { AlignCenter, ArrowUpToLine, AlignLeft, AlignRight, Ban, Bold, ChevronDown, Circle, Diamond, Ellipsis, Menu as LinesIcon, Slash, Square, SquareDashed, SquareSlash, StickyNote, Strikethrough, Trash2 } from 'lucide-react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -107,12 +107,13 @@ interface Props {
   onHex: (hex: string, final: boolean, fresh: boolean) => void
   onBorderHex: (hex: string, final: boolean, fresh: boolean) => void
   onAlign: (a: TextAlign) => void
+  onTextTop: (top: boolean) => void
   onSize: (px: number) => void
   onEmphasis: (style: EmphasisStyle, on: boolean) => void
   onDelete: () => void
 }
 
-export default function ShapeToolbar({ shapes, onColor, onFill, onKind, onWeight, onBorder, onBorderColor, onHex, onBorderHex, onAlign, onSize, onEmphasis, onDelete }: Props) {
+export default function ShapeToolbar({ shapes, onColor, onFill, onKind, onWeight, onBorder, onBorderColor, onHex, onBorderHex, onAlign, onTextTop, onSize, onEmphasis, onDelete }: Props) {
   const { t } = useTranslation()
   const kinds: { kind: ShapeKind; label: string; icon: ReactNode }[] = [
     { kind: 'rect', label: t('components.canvas.tool_rect'), icon: <Square size={16} /> },
@@ -143,6 +144,8 @@ export default function ShapeToolbar({ shapes, onColor, onFill, onKind, onWeight
     ? texted[0].fontSize ?? defaultFontSize(texted[0].kind) : undefined
   const align = texted.length && texted.every(s => (s.align ?? defaultAlign(s.kind)) === (texted[0].align ?? defaultAlign(texted[0].kind)))
     ? texted[0].align ?? defaultAlign(texted[0].kind) : undefined
+  // Only a rectangle, ellipse or diamond centres its text, so only those can move it to the top.
+  const topable = shapes.filter(s => s.kind === 'rect' || s.kind === 'ellipse' || s.kind === 'diamond')
   const aligns: { align: TextAlign; label: string; icon: ReactNode }[] = [
     { align: 'left', label: t('components.canvas.align_left'), icon: <AlignLeft size={16} /> },
     { align: 'center', label: t('components.canvas.align_center'), icon: <AlignCenter size={16} /> },
@@ -201,6 +204,12 @@ export default function ShapeToolbar({ shapes, onColor, onFill, onKind, onWeight
           )} />
       )}
       {painted.some(s => s.kind !== 'sticky') && rule}
+      {topable.length > 0 && (
+        <Toggle on={topable.every(s => s.valign === 'top') ? true : topable.some(s => s.valign === 'top') ? 'mixed' : false}
+          label={t('components.canvas.text_top')} onClick={() => onTextTop(!topable.every(s => s.valign === 'top'))}>
+          <ArrowUpToLine size={16} />
+        </Toggle>
+      )}
       {texted.length > 0 && (
         <>
           <Menu label={t('components.canvas.align')} icon={aligns.find(a => a.align === align)?.icon ?? <AlignCenter size={16} />}>
