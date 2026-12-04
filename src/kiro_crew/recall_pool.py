@@ -358,7 +358,9 @@ def spawn_child(
 
     free_mb = (free_memory_mb or _free_memory_mb)()
     if 0 < free_mb < max_rss_mb:
-        raise ChildUnavailable(f"only {free_mb:.0f} MB free, a recall child may need {max_rss_mb} MB")
+        raise ChildUnavailable(
+            f"only {free_mb:.0f} MB free, a recall child may need {max_rss_mb} MB"
+        )
     # -P: never put the working directory on the child's sys.path, so a
     # kiro_crew/ directory in the gateway's cwd cannot shadow the package.
     argv = argv or platform_compat.isolated_python_argv("-P", "-m", _CHILD_MODULE)

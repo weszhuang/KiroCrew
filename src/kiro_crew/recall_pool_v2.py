@@ -101,6 +101,9 @@ SHRINK_IDLE_SECS = 60.0
 IDLE_STOP_SECS = 600.0
 #: Longest a caller waits for a busy child before it runs in the gateway.
 WAIT_FOR_CHILD_SECS = 10.0
+#: Time a caller keeps before its route's deadline for the gateway's own recall:
+#: the wait for a child ends this long before the deadline.
+LOCAL_RESERVE_SECS = 3.0
 #: Longest a new child may take to open its store and build its index.
 WARM_TIMEOUT_SECS = 300.0
 #: Longest one recall may take in a child, the decision hook's round trip included.
@@ -634,11 +637,23 @@ def in_child(
     """
     from kiro_crew import memory_usage
 
+    from kiro_crew.embeddings import embedding_work
+
     pool = pool_for(tier, store_name)
     if pool is None or _space_stale(tier):
         return None
-    child = pool.acquire()
+    work = embedding_work.get()
+    wait = WAIT_FOR_CHILD_SECS
+    if work is not None:
+        # Leave the gateway time to answer itself before the route's deadline.
+        wait = max(0.0, min(wait, work.deadline - time.monotonic() - LOCAL_RESERVE_SECS))
+        if work.expired():
+            return None
+    child = pool.acquire(wait)
     if child is None:
+        return None
+    if work is not None and work.expired():
+        pool.release(child, "ok")  # the caller is gone: run nothing for it
         return None
     job = {
         "kind": "recall_v2",

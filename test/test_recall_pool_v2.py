@@ -656,3 +656,69 @@ def test_answer_uses_the_child_and_never_the_gateway_threads(tmp_path, monkeypat
         assert asyncio.run(both()) == [{"from": "gateway"}, {"from": "child"}]
     finally:
         pool.close()
+
+
+def test_a_busy_pool_leaves_the_gateway_time_before_the_route_deadline(
+    tmp_path, monkeypatch
+) -> None:
+    import time
+
+    from kiro_crew.embeddings_settings import EmbeddingWork, embedding_work
+
+    body = """
+    if job.get("kind") == "warm_v2":
+        send({"op": "result", "id": job["id"], "ok": True})
+    else:
+        time.sleep(60)
+    """
+    pool = _stub_pool(tmp_path, monkeypatch, body, ceiling=1)
+    tier, calls = _gateway_tier()
+    try:
+        pool.grow(1)
+        assert _until(lambda: pool.counts()["idle"] == 1)
+        holder = threading.Thread(target=_call, args=(tier,), daemon=True)
+        holder.start()
+        assert _until(lambda: pool.counts()["busy"] == 1)
+        # The route has 3.5 s left: the wait for the busy child ends at 0.5 s.
+        token = embedding_work.set(EmbeddingWork(deadline=time.monotonic() + 3.5))
+        try:
+            started = time.monotonic()
+            got = rp2.in_child(
+                tier,
+                "member-stub",
+                "q",
+                cap=3000,
+                project_dir=None,
+                keep=None,
+                conversation_id="",
+            )
+            waited = time.monotonic() - started
+        finally:
+            embedding_work.reset(token)
+        assert got is None
+        assert waited < 2.0, waited
+    finally:
+        pool.close()
+
+
+class TestFollowerCatchUp:
+    def test_changes_the_owner_trimmed_before_a_follower_saw_them_rebuild(self, alice) -> None:
+        from kiro_crew.memory_index import store_index
+
+        with alice._db_lock:
+            changelog.install(alice.db, alice._lineage)
+            alice.db.commit()
+        seen = changelog.current_seq(alice.db)
+        alice.set_semantic("project.deploy.region", "kubernetes rollout in eu-west", 0.9, "user")
+        with alice._db_lock:
+            assert changelog.current_seq(alice.db) > seen
+            changelog.trim(alice.db, changelog.current_seq(alice.db))
+            alice.db.commit()
+        alice._index_follower = True
+        index = store_index.StoreIndex(alice, store_index.IndexSettings(mode="on"))
+        backend = SimpleNamespace(
+            status=lambda: SimpleNamespace(applied_seq=seen),
+            remove=lambda *a, **k: None,
+            upsert=lambda *a, **k: None,
+        )
+        assert index._catch_up(backend) is False, "a trimmed gap must rebuild, not read as current"

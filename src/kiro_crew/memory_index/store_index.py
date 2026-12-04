@@ -396,6 +396,10 @@ class StoreIndex:
             changes = changelog.changes_after(store.db, applied, CATCH_UP_MAX + 1)
         if len(changes) > CATCH_UP_MAX:
             return False
+        if not changes or changes[0][0] != applied + 1:
+            # Seqs are gapless, so a missing first row was trimmed by the owner
+            # before this index saw it (a follower lags the owner): rebuild.
+            return False
         live, gone = self._docs_for(changes)
         last = changes[-1][0] if changes else current
         # Only the last write advances the seq: when an earlier one lands and a
