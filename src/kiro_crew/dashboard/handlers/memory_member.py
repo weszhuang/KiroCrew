@@ -379,23 +379,28 @@ async def api_memory_recall(request: web.Request) -> web.Response:
             ) as sink,
             memory_usage.collect() as uses,
         ):
-            # A V2 member store's recall runs in a recall-pool child when one is warm,
-            # and here otherwise (`recall_pool_v2`); every other store runs here.
-            result = (
-                await run_in_embed_pool(
-                    recall_pool_v2.recall,
+            result: dict = {}
+            if tier is not None:
+                keep = _memory_recall_keep(state, session, query, decision_pending, name)
+                recall_kwargs: dict[str, Any] = {
+                    "cap": 3000,
+                    "project_dir": str(project) if project else None,
+                    "keep": keep,
+                    "conversation_id": session,
+                }
+                filter_kwargs: dict[str, Any] = {} if filters is None else {"filters": filters}
+                # A V2 member store's recall runs in a recall-pool child when one is
+                # warm (`recall_pool_v2`); every other recall runs here.
+                result = await recall_pool_v2.answer(
                     tier,
                     name,
                     query,
-                    cap=3000,
-                    project_dir=str(project) if project else None,
-                    keep=_memory_recall_keep(state, session, query, decision_pending, name),
-                    conversation_id=session,
                     filters=filters,
+                    run_here=functools.partial(
+                        run_in_embed_pool, tier.recall, query, **recall_kwargs, **filter_kwargs
+                    ),
+                    **recall_kwargs,
                 )
-                if tier is not None
-                else {}
-            )
         recalled_lessons = list(
             (sink.get(injection_receipts.RECALLED_LESSONS) or {}).get("ids") or ()
         )

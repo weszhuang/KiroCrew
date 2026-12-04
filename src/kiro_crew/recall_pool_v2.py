@@ -60,16 +60,20 @@ committed before the call started is in the answer, as in the gateway.
 
 from __future__ import annotations
 
+import asyncio
 import atexit
+import contextvars
+import functools
 import logging
 import os
 import threading
 import time
 import weakref
 from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from kiro_crew import recall_pool
 from kiro_crew.consolidation_write_child import ChildUnavailable, _Conn
@@ -373,9 +377,7 @@ class StorePool:
             # Waiters re-check: with no live child left they go to the gateway.
             self._cond.notify_all()
 
-    def run(
-        self, child: _Child, job: dict[str, Any], serve: dict[str, Callable]
-    ) -> dict[str, Any]:
+    def run(self, child: _Child, job: dict[str, Any], serve: dict[str, Callable]) -> dict[str, Any]:
         """Run *job* on *child*; raises :class:`ChildUnavailable` when it did not finish."""
         with self._cond:
             self._next_id += 1
@@ -569,7 +571,42 @@ def _serve_keep(keep: Callable[[list[dict]], list[dict] | None]) -> Callable:
     return serve
 
 
-def recall(
+def _space_stale(tier: Any) -> bool:
+    """The gateway-side half of ``check_recall_query``: its managed embedder moved to
+    another model than the one the store's vectors came from. A child has no
+    embedder of its own, so it cannot see this."""
+    from kiro_crew import embeddings
+
+    try:
+        with tier._db_lock:
+            return tier.embed_fn is embeddings.make_sync_embed_fn() and bool(
+                embeddings.store_embedding_space_is_stale(tier)
+            )
+    except Exception:  # noqa: BLE001 - unknown reads as stale: the gateway answers
+        logger.debug("Could not read the store's embedding space", exc_info=True)
+        return True
+
+
+def _restate_operating_point(tier: Any, result: dict) -> None:
+    """Describe the gateway's embedder in ``retrieval.operating_point``.
+
+    The child's describes its own stand-in embedder. The floors it reports say
+    whether the query vector was instructed, which is the one fact taken from it.
+    """
+    from kiro_crew import memory_v2
+    from kiro_crew.memory_recall import v2_operating_point
+
+    evidence = result.get("retrieval")
+    point = evidence.get("operating_point") if isinstance(evidence, dict) else None
+    if not isinstance(point, dict):
+        return
+    instructed = point.get("short_cosine_floor") == memory_v2.INSTRUCTED_SHORT_COSINE_FLOOR
+    evidence["operating_point"] = v2_operating_point(
+        tier.recorded_embedding_space(), embed_fn=tier.embed_fn, instructed=instructed
+    )
+
+
+def in_child(
     tier: Any,
     store_name: str | None,
     query: str,
@@ -579,30 +616,23 @@ def recall(
     keep: Callable[[list[dict]], list[dict] | None] | None,
     conversation_id: str,
     filters: Any = None,
-) -> dict:
-    """``tier.recall(...)``, answered by a child of the store's pool when one is warm.
+) -> dict | None:
+    """``tier.recall(...)`` answered by a warm child of the store's pool, or ``None``
+    when the caller must run the recall in the gateway.
 
-    Runs on the thread the caller gave the recall (``run_in_embed_pool``), so the
-    caller's context variables (deadline, collectors) are this thread's.
+    ``None`` covers every case the pool does not answer: not eligible, no warm child
+    within :data:`WAIT_FOR_CHILD_SECS`, a child lost or reporting an error (the
+    gateway's run is the one retry), and an embedding model that moved. Blocks; the
+    caller's context variables (deadline, collectors) must be this thread's.
     """
     from kiro_crew import memory_usage
 
-    kwargs: dict[str, Any] = {} if filters is None else {"filters": filters}
-
-    def in_gateway() -> dict:
-        return tier.recall(
-            query,
-            cap=cap,
-            project_dir=project_dir,
-            keep=keep,
-            conversation_id=conversation_id,
-            **kwargs,
-        )
-
     pool = pool_for(tier, store_name)
-    child = pool.acquire() if pool is not None else None
-    if pool is None or child is None:
-        return in_gateway()
+    if pool is None or _space_stale(tier):
+        return None
+    child = pool.acquire()
+    if child is None:
+        return None
     job = {
         "kind": "recall_v2",
         "db_path": pool.db_path,
@@ -626,14 +656,19 @@ def recall(
         frame = pool.run(child, job, serve)
     except ChildUnavailable as exc:
         logger.warning("A recall child was lost (%s); answering in the gateway", exc)
-        return in_gateway()
+        return None
     result = frame.get("result")
     if not frame.get("ok") or not isinstance(result, dict):
         logger.warning(
             "A recall child reported an error (%s); answering in the gateway",
             frame.get("message"),
         )
-        return in_gateway()
+        return None
+    if _space_stale(tier):
+        # The embedding model moved while the child read: the gateway's own recall
+        # discards such an answer and ranks by keyword, so it answers this one.
+        return None
+    _restate_operating_point(tier, result)
     recall_pool._replay_records(frame)
     uses = frame.get("uses")
     if isinstance(uses, dict):
@@ -642,6 +677,46 @@ def recall(
             Counter({str(k): int(n) for k, n in uses.items() if isinstance(n, int)}).elements(),
         )
     return result
+
+
+#: Threads that wait on children. A child's caller only waits on a pipe, so these
+#: are not the gateway's eight recall threads: those stay for recalls run here.
+_WAITERS = 32
+_executor: ThreadPoolExecutor | None = None
+_executor_lock = threading.Lock()
+
+
+def _waiters() -> ThreadPoolExecutor:
+    global _executor
+    with _executor_lock:
+        if _executor is None:
+            _executor = ThreadPoolExecutor(_WAITERS, thread_name_prefix="kc-recall2")
+        return _executor
+
+
+async def answer(
+    tier: Any,
+    store_name: str | None,
+    query: str,
+    *,
+    run_here: Callable[[], Awaitable[dict]],
+    **kwargs: Any,
+) -> dict:
+    """The recall answer: from a child when one is warm, else ``await run_here()``.
+
+    *kwargs* are :func:`in_child`'s. The wait for a child runs on this module's
+    own threads with the caller's context, so a burst that children answer never
+    holds the gateway's recall threads.
+    """
+    if not ENABLED or recall_pool.in_child():
+        return await run_here()
+    loop = asyncio.get_running_loop()
+    context = contextvars.copy_context()
+    result = await loop.run_in_executor(
+        _waiters(),
+        functools.partial(context.run, in_child, tier, store_name, query, **kwargs),
+    )
+    return result if result is not None else await run_here()
 
 
 # ── child side ──
@@ -698,9 +773,7 @@ def child_warm(state: Any, job: dict[str, Any]) -> dict[str, Any]:
         if state_name != "building":
             break
         time.sleep(0.25)  # flake-ok: polls a background build in a child process
-    threading.Thread(
-        target=_follow, args=(store,), name="kc-recall2-follow", daemon=True
-    ).start()
+    threading.Thread(target=_follow, args=(store,), name="kc-recall2-follow", daemon=True).start()
     return {"ok": True, "index": state_name if index is not None else "off"}
 
 

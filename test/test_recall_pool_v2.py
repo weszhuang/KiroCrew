@@ -136,7 +136,7 @@ class TestEndToEnd:
         _warm_pool(alice, "member-alice")
         _forbid_gateway(alice, monkeypatch)
         got = [
-            rp2.recall(
+            rp2.in_child(
                 alice,
                 "member-alice",
                 QUERY,
@@ -163,7 +163,7 @@ class TestEndToEnd:
         expected = _in_gateway(alice, keep=keep)
         _warm_pool(alice, "member-alice")
         _forbid_gateway(alice, monkeypatch)
-        got = rp2.recall(
+        got = rp2.in_child(
             alice,
             "member-alice",
             QUERY,
@@ -183,7 +183,7 @@ class TestEndToEnd:
         _warm_pool(alice, "member-alice")
         _forbid_gateway(alice, monkeypatch)
         with memory_usage.collect() as got:
-            rp2.recall(
+            rp2.in_child(
                 alice,
                 "member-alice",
                 QUERY,
@@ -203,7 +203,7 @@ class TestEndToEnd:
         alice.set_semantic("project.deploy.region", "kubernetes rollout in eu-west", 0.9, "user")
         expected = _in_gateway(alice)
         _forbid_gateway(alice, monkeypatch)
-        got = rp2.recall(
+        got = rp2.in_child(
             alice,
             "member-alice",
             QUERY,
@@ -247,9 +247,7 @@ class TestStoreBinding:
             rp2._bound_store(self._state(opened), {"db_path": alice_db, "store": "member-bob"})
         assert opened == []
 
-    def test_a_tier_whose_name_disagrees_with_its_file_gets_no_pool(
-        self, alice, on
-    ) -> None:
+    def test_a_tier_whose_name_disagrees_with_its_file_gets_no_pool(self, alice, on) -> None:
         assert rp2.pool_for(alice, "member-bob") is None
         assert rp2.pool_for(alice, "") is None
 
@@ -332,6 +330,7 @@ def _gateway_tier():
         recall=lambda query, **kw: calls.append(query) or {"from": "gateway"},
         embed_fn=None,
         space_generation=0,
+        _db_lock=threading.RLock(),
         _try_embed=lambda *a, **k: None,
     )
     return tier, calls
@@ -374,9 +373,11 @@ def _until(predicate, timeout: float = 30.0) -> bool:
 
 
 def _call(tier) -> dict:
-    return rp2.recall(
+    """What ``answer`` returns: the child's answer, else the gateway's own recall."""
+    got = rp2.in_child(
         tier, "member-stub", "q", cap=3000, project_dir=None, keep=None, conversation_id=""
     )
+    return got if got is not None else tier.recall("q")
 
 
 class TestColdAndLost:
@@ -571,3 +572,62 @@ def test_a_pool_child_never_offloads_again(alice, on, monkeypatch) -> None:
 def test_off_means_no_pool(alice, monkeypatch) -> None:
     monkeypatch.setattr(rp2, "ENABLED", False)
     assert rp2.pool_for(alice, "member-alice") is None
+
+
+class TestGatewayFacts:
+    def test_the_operating_point_describes_the_gateway_embedder(self, monkeypatch) -> None:
+        from kiro_crew import memory_recall, memory_v2
+
+        seen: list[tuple] = []
+
+        def point(signature, *, embed_fn=None, instructed=False):
+            seen.append((signature, embed_fn, instructed))
+            return {"from": "gateway"}
+
+        monkeypatch.setattr(memory_recall, "v2_operating_point", point)
+        embed = object()
+        tier = SimpleNamespace(recorded_embedding_space=lambda: "sig", embed_fn=embed)
+        child_point = {"short_cosine_floor": memory_v2.INSTRUCTED_SHORT_COSINE_FLOOR}
+        result = {"retrieval": {"operating_point": child_point}}
+        rp2._restate_operating_point(tier, result)
+        assert result["retrieval"]["operating_point"] == {"from": "gateway"}
+        assert seen == [("sig", embed, True)]
+
+    def test_a_model_that_moved_during_the_read_is_answered_in_the_gateway(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        pool = _stub_pool(tmp_path, monkeypatch, _ANSWER)
+        tier, calls = _gateway_tier()
+        stale = iter([False, True])
+        monkeypatch.setattr(rp2, "_space_stale", lambda _tier: next(stale))
+        try:
+            pool.grow(1)
+            assert _until(lambda: pool.counts()["idle"] == 1)
+            assert _call(tier) == {"from": "gateway"}
+            assert calls == ["q"]
+        finally:
+            pool.close()
+
+
+def test_answer_uses_the_child_and_never_the_gateway_threads(tmp_path, monkeypatch) -> None:
+    import asyncio
+
+    monkeypatch.setattr(rp2, "ENABLED", True)
+    pool = _stub_pool(tmp_path, monkeypatch, _ANSWER)
+    tier, calls = _gateway_tier()
+
+    async def run_here() -> dict:
+        return {"from": "gateway"}
+
+    async def both() -> list[dict]:
+        kwargs = dict(cap=3000, project_dir=None, keep=None, conversation_id="")
+        cold = await rp2.answer(tier, "member-stub", "q", run_here=run_here, **kwargs)
+        pool.grow(1)
+        assert await asyncio.to_thread(_until, lambda: pool.counts()["idle"] == 1)
+        warm = await rp2.answer(tier, "member-stub", "q", run_here=run_here, **kwargs)
+        return [cold, warm]
+
+    try:
+        assert asyncio.run(both()) == [{"from": "gateway"}, {"from": "child"}]
+    finally:
+        pool.close()
