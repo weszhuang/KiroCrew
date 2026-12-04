@@ -3870,7 +3870,9 @@ and level 42 adds `ChatPanel`'s [`hide`](#native-chat-panel), and level 43 adds
 the pool's [tool allowlist and step and credit caps](#a-tasks-limits-level-43), and level 44 adds
 [unattended tasks](#unattended-tasks-level-44), and level 45 adds
 `ChatPanel`'s [`onStatus`](#native-chat-panel), and level 46 adds
-the backend SDK's `read_prefix_nofollow` and `vetted_executable`;
+the backend SDK's `read_prefix_nofollow` and `vetted_executable`, and level 47 adds the
+checkout pin (`pin`, `checkout`) and build state (`build`) to `pod status --json` and the
+service unit and home to each `pod ls --json` row;
 each level
 includes every level below it. Several seams
 share level 7, three share level 8, level 10 is shared by the seams of the batch it

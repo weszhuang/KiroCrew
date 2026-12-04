@@ -268,6 +268,13 @@ the gateway's no-follow read cut at a byte count, which refuses a hardlinked fil
 judges a link by its real target as the whole-file read does; and
 ``vetted_executable``, the gateway's provenance check of an executable the app found,
 which only refuses and runs nothing.
+
+Level 47 completes the JSON the pod CLI's read verbs print for an app that drives the
+CLI: ``pod status --json`` names the checkout the pod's env file pins, read through the
+gateway's no-follow read and answered ``unreadable``, with no checkout and a denial
+row, when the file is there but cannot be read positively, and whether the checkout
+``pod up`` would boot has its venv and SPA dist built; each ``pod ls --json`` row names
+its service unit and home as ``pod status --json`` does.
 """
 
-APP_SDK_LEVEL = 46
+APP_SDK_LEVEL = 47

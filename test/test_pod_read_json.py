@@ -1,0 +1,274 @@
+"""The pin and build facts ``pod status --json`` names, and the identity on ``pod ls --json`` rows.
+
+An app that drives the pod CLI must be able to refuse an action on a pod that is not
+pinned to the checkout it means without reading the pods directory itself, so the pin
+read is fail-closed: only a missing env file is ``absent``, and every file that cannot be
+read positively is ``unreadable``, names no checkout and writes one denial row. The
+fixtures come from ``pod_helpers.py``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+
+import pytest
+from pod_helpers import (  # noqa: F401 -- the autouse fixtures register by import
+    _fake_node_toolchain,
+    _isolate_pod_host_state,
+    _ready_worktree,
+    _systemd_backend,
+)
+
+from kiro_crew import hooks
+from kiro_crew.pod import cli as pod_cli
+from kiro_crew.pod import provision as prov
+from kiro_crew.pod import read_json
+from kiro_crew.pod import runtime as rt
+from kiro_crew.pod.config import PodConfig
+
+
+@pytest.fixture
+def plane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PodConfig:
+    """A pod plane under *tmp_path* with every service-manager probe answered."""
+    monkeypatch.setenv("KIROCREW_POD_WORKTREES_ROOT", str(tmp_path / "wts"))
+    monkeypatch.setenv("KIROCREW_POD_ROOT", str(tmp_path / "pods"))
+    monkeypatch.setenv("KIROCREW_POD_ENV_DIR", str(tmp_path / "env"))
+    monkeypatch.setattr(rt, "_git_worktrees", lambda ref: {})
+    monkeypatch.setattr(rt, "require_backend", lambda: None)
+    monkeypatch.setattr(rt, "derive_port", lambda cfg, n: 7811)
+    monkeypatch.setattr(rt, "is_active", lambda cfg, n: False)
+    monkeypatch.setattr(rt, "health", lambda cfg, n, p: 0)
+    cfg = PodConfig.load()
+    cfg.pods_dir.mkdir(parents=True)
+    return cfg
+
+
+@pytest.fixture
+def audits(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, str, str]]:
+    rows: list[tuple[str, str, str, str]] = []
+    monkeypatch.setattr(
+        pod_cli,
+        "_audit",
+        lambda op, outcome, resources="", error="": rows.append((op, outcome, resources, error)),
+    )
+    return rows
+
+
+def _status(cfg: PodConfig, capsys: pytest.CaptureFixture, name: str = "demo") -> dict:
+    pod_cli._status(cfg, argparse.Namespace(name=name, json=True))
+    return json.loads(capsys.readouterr().out)
+
+
+class TestPin:
+    def test_no_env_file_is_absent(self, plane: PodConfig, capsys, audits) -> None:
+        row = _status(plane, capsys)
+        assert (row["pin"], row["checkout"]) == (read_json.PIN_ABSENT, None)
+        assert audits == []
+
+    def test_a_pinned_checkout_is_named_as_boot_expands_it(
+        self, plane: PodConfig, tmp_path: Path, capsys, audits
+    ) -> None:
+        checkout = _ready_worktree(tmp_path / "wts", "demo")
+        rt.write_env_file(plane, "demo", {"CHECKOUT": str(checkout), "MEMORY": "8G"})
+        row = _status(plane, capsys)
+        assert (row["pin"], row["checkout"]) == (read_json.PIN_PINNED, str(checkout))
+        assert audits == []
+
+    def test_an_env_file_without_a_checkout_is_unset(
+        self, plane: PodConfig, capsys, audits
+    ) -> None:
+        rt.write_env_file(plane, "demo", {"MEMORY": "8G"})
+        row = _status(plane, capsys)
+        assert (row["pin"], row["checkout"]) == (read_json.PIN_UNSET, None)
+        assert audits == []
+
+    def test_a_hardlinked_env_file_is_unreadable_and_audited(
+        self, plane: PodConfig, tmp_path: Path, capsys, audits
+    ) -> None:
+        """Two names on one inode: the pin could be another file's bytes."""
+        other = tmp_path / "other.env"
+        other.write_text(f"CHECKOUT='{tmp_path}'\n", encoding="utf-8")
+        os.link(other, plane.env_file("demo"))
+        row = _status(plane, capsys)
+        assert (row["pin"], row["checkout"], row["build"]) == (
+            read_json.PIN_UNREADABLE,
+            None,
+            None,
+        )
+        assert audits == [("pod.status", "denied", "name=demo", "checkout pin unreadable")]
+
+    def test_a_symlinked_env_file_is_unreadable_and_audited(
+        self, plane: PodConfig, tmp_path: Path, capsys, audits
+    ) -> None:
+        """The pods directory is agent-writable: a link there must never name a checkout."""
+        target = tmp_path / "planted.env"
+        target.write_text(f"CHECKOUT='{tmp_path}'\n", encoding="utf-8")
+        plane.env_file("demo").symlink_to(target)
+        row = _status(plane, capsys)
+        assert (row["pin"], row["checkout"], row["build"]) == (
+            read_json.PIN_UNREADABLE,
+            None,
+            None,
+        )
+        assert audits == [("pod.status", "denied", "name=demo", "checkout pin unreadable")]
+
+    def test_a_directory_at_the_env_file_is_unreadable(
+        self, plane: PodConfig, capsys, audits
+    ) -> None:
+        plane.env_file("demo").mkdir()
+        assert _status(plane, capsys)["pin"] == read_json.PIN_UNREADABLE
+        assert [a[1] for a in audits] == ["denied"]
+
+    def test_an_env_file_that_does_not_decode_is_unreadable(
+        self, plane: PodConfig, capsys, audits
+    ) -> None:
+        plane.env_file("demo").write_bytes("CHECKOUT=/x\n".encode("utf-16"))
+        assert _status(plane, capsys)["pin"] == read_json.PIN_UNREADABLE
+        assert [a[1] for a in audits] == ["denied"]
+
+    def test_an_env_file_over_the_cap_is_unreadable(self, plane: PodConfig, capsys, audits) -> None:
+        plane.env_file("demo").write_bytes(b"#" * (read_json._PIN_MAX_BYTES + 1))
+        assert _status(plane, capsys)["pin"] == read_json.PIN_UNREADABLE
+
+    @pytest.mark.parametrize("error", [PermissionError("denied"), OSError("io")])
+    def test_a_stat_that_fails_is_unreadable_not_absent(
+        self, plane: PodConfig, monkeypatch: pytest.MonkeyPatch, error: OSError
+    ) -> None:
+        """Only FileNotFoundError says the file is missing; any other stat error is unknown."""
+
+        def _fail(path: object) -> os.stat_result:
+            raise error
+
+        monkeypatch.setattr(read_json.os, "lstat", _fail)
+        assert read_json.pin(plane, "demo") == {
+            "pin": read_json.PIN_UNREADABLE,
+            "checkout": None,
+        }
+
+    def test_a_read_gate_that_raises_is_unreadable(
+        self, plane: PodConfig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rt.write_env_file(plane, "demo", {"CHECKOUT": "/x"})
+
+        def _raise(*a: object, **k: object) -> bytes:
+            raise OSError("sharing violation")
+
+        monkeypatch.setattr(hooks, "safe_read_file_bytes_nolink", _raise)
+        assert read_json.pin(plane, "demo")["pin"] == read_json.PIN_UNREADABLE
+
+    def test_the_read_goes_through_the_gate_inside_the_pods_dir(
+        self, plane: PodConfig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rt.write_env_file(plane, "demo", {"CHECKOUT": "/x"})
+        seen: list[tuple[str, object]] = []
+
+        def _gate(raw: str, within_root: object = None, **k: object) -> bytes | None:
+            seen.append((raw, within_root))
+            return None
+
+        monkeypatch.setattr(hooks, "safe_read_file_bytes_nolink", _gate)
+        assert read_json.pin(plane, "demo")["pin"] == read_json.PIN_UNREADABLE
+        assert seen == [(str(plane.env_file("demo")), str(plane.pods_dir))]
+
+
+class TestBuild:
+    def test_the_pinned_checkout_reports_its_venv_and_dist(
+        self, plane: PodConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, audits
+    ) -> None:
+        checkout = _ready_worktree(tmp_path / "wts", "demo")
+        rt.write_env_file(plane, "demo", {"CHECKOUT": str(checkout)})
+        monkeypatch.setattr(
+            prov, "has_venv", lambda co, require_stamp=True: co == checkout and not require_stamp
+        )
+        monkeypatch.setattr(prov, "has_dist", lambda co: co == checkout)
+        assert _status(plane, capsys)["build"] == {
+            "checkout": str(checkout),
+            "venv": False,
+            "venv_present": True,
+            "dist": True,
+        }
+
+    def test_an_unpinned_name_resolves_without_the_pin(
+        self, plane: PodConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The pin was already read strictly; the fail-open re-read must not stand in."""
+        checkout = _ready_worktree(tmp_path / "wts", "demo")
+        calls: list[bool] = []
+
+        def _resolve(cfg: PodConfig, name: str, *, cwd: Path | None = None, use_pin: bool = True):
+            calls.append(use_pin)
+            return checkout
+
+        monkeypatch.setattr(rt, "resolve_checkout", _resolve)
+        monkeypatch.setattr(prov, "has_venv", lambda co, require_stamp=True: True)
+        monkeypatch.setattr(prov, "has_dist", lambda co: True)
+        doc = read_json.build(plane, "demo", read_json.pin(plane, "demo"))
+        assert doc is not None and doc["checkout"] == str(checkout)
+        assert calls == [False]
+
+    def test_a_pinned_checkout_that_is_gone_resolves_as_up_would(
+        self, plane: PodConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fallback = _ready_worktree(tmp_path / "wts", "demo")
+        rt.write_env_file(plane, "demo", {"CHECKOUT": str(tmp_path / "gone")})
+        monkeypatch.setattr(
+            rt, "resolve_checkout", lambda cfg, name, *, cwd=None, use_pin=True: fallback
+        )
+        monkeypatch.setattr(prov, "has_venv", lambda co, require_stamp=True: False)
+        monkeypatch.setattr(prov, "has_dist", lambda co: False)
+        doc = read_json.build(plane, "demo", read_json.pin(plane, "demo"))
+        assert doc == {
+            "checkout": str(fallback),
+            "venv": False,
+            "venv_present": False,
+            "dist": False,
+        }
+
+    def test_no_checkout_is_null(self, plane: PodConfig, capsys, audits) -> None:
+        assert _status(plane, capsys, name="nowhere")["build"] is None
+
+    def test_an_unreadable_pin_guesses_no_checkout(
+        self, plane: PodConfig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            rt,
+            "resolve_checkout",
+            lambda *a, **k: pytest.fail("no checkout past an unreadable pin"),
+        )
+        unreadable = {"pin": read_json.PIN_UNREADABLE, "checkout": None}
+        assert read_json.build(plane, "demo", unreadable) is None
+
+    def test_a_probe_that_fails_is_null(
+        self, plane: PodConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        checkout = _ready_worktree(tmp_path / "wts", "demo")
+        rt.write_env_file(plane, "demo", {"CHECKOUT": str(checkout)})
+
+        def _fail(co: Path) -> bool:
+            raise OSError("unreadable tree")
+
+        monkeypatch.setattr(prov, "has_dist", _fail)
+        assert read_json.build(plane, "demo", read_json.pin(plane, "demo")) is None
+
+
+def test_the_text_status_reads_no_pin(
+    plane: PodConfig, monkeypatch: pytest.MonkeyPatch, capsys, audits
+) -> None:
+    """The one-line form is unchanged: only --json reads and reports the pin."""
+    monkeypatch.setattr(read_json, "pin", lambda *a: pytest.fail("text status read the pin"))
+    pod_cli._status(plane, argparse.Namespace(name="demo", json=False))
+    assert capsys.readouterr().out.startswith("demo: down")
+
+
+def test_each_ls_row_names_its_unit_and_home(
+    plane: PodConfig, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.setattr(rt, "active_names", lambda cfg: {"alpha", "beta"})
+    pod_cli._ls(plane, argparse.Namespace(json=True))
+    rows = json.loads(capsys.readouterr().out)
+    assert [(r["name"], r["unit"], r["home"]) for r in rows] == [
+        (n, rt.pod_unit(plane, n), str(plane.home_dir(n))) for n in ("alpha", "beta")
+    ]
