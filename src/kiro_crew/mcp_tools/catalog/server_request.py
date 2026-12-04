@@ -37,6 +37,27 @@ _DESCRIPTION = (
 )
 
 
+#: ``propose_hook``: the same card path, for a PreToolUse hook.
+_HOOK_DESCRIPTION = (
+    "Ask the user to create a PreToolUse hook: a shell command Kiro Crew runs before "
+    "a tool call, which stops the call when it exits 2 (its stderr is the reason the "
+    "agent reads). Use it when a mistake can be caught by a rule on a tool call (a "
+    "command, a path, a flag): a hook stops it every time, a lesson only when it is "
+    "read. matcher is the tool name the hook runs for, a glob or names joined by '|' "
+    "(for shell commands 'execute_bash|shell|run_command'; empty for every tool). "
+    "command is one POSIX shell line or script that reads the call as JSON on stdin "
+    "({tool_name, tool_input}; a shell call's text is tool_input.command) and exits 0 "
+    "to allow or 2 to deny; any other exit also denies, so make it exit 0 on every "
+    "call it does not mean to stop. Put the whole logic in command; do not point it "
+    "at a script file. The card shows the command in full and offers where it runs: "
+    "this bot and its tasks, or the folder of this chat's project; the user ticks "
+    "which before pressing Create, and the outcome you get says the scope that was "
+    "created. You cannot create, edit or remove hooks any other way. Only a message "
+    "the user sent in the dashboard can raise the card; a task, schedule, subagent "
+    "or channel is refused with the reason. Nothing changes when you call this."
+)
+
+
 def schemas() -> list[dict[str, Any]]:
     return [
         {
@@ -98,5 +119,41 @@ def schemas() -> list[dict[str, Any]]:
                 "required": [],
                 "additionalProperties": False,
             },
-        }
+        },
+        {
+            "name": "propose_hook",
+            "description": _HOOK_DESCRIPTION,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "maxLength": 200,
+                        "description": "What the hook does, in a few plain words; the card's title. E.g. 'No git writes in the live checkout'.",
+                    },
+                    "does": {
+                        "type": "string",
+                        "maxLength": 200,
+                        "description": "One plain sentence for a person who will not read the command: what it stops or does, and where. The card shows it above the command. Not the name again, and not 'runs a check'. E.g. 'Stops git checkout, reset and pull in /home/alex/app'.",
+                    },
+                    "matcher": {
+                        "type": "string",
+                        "maxLength": 500,
+                        "description": "The tool names it runs for; empty for every tool.",
+                    },
+                    "command": {
+                        "type": "string",
+                        "maxLength": 2000,
+                        "description": "The whole POSIX shell command or script.",
+                    },
+                    "reason": {
+                        "type": "string",
+                        "maxLength": 500,
+                        "description": "One line: the mistake this hook stops.",
+                    },
+                },
+                "required": ["name", "does", "command"],
+                "additionalProperties": False,
+            },
+        },
     ]

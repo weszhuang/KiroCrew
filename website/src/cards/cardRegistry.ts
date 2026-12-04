@@ -4,13 +4,13 @@
  * params; it never supplies a component, a form or a request address.
  */
 import type { ComponentType } from 'react'
-import { AlarmClock, Brain,
+import { AlarmClock, Anchor, Brain,
   CalendarClock, Cog, FolderCog, Workflow, Goal, Gauge, KeyRound, LayoutDashboard, Link2, Plug, Power, ShieldCheck, ShieldOff, UserPlus, UserCog, Wrench, LayoutTemplate, PackagePlus, PackageOpen,
   type LucideIcon,
 } from 'lucide-react'
 import { i18nT } from '../i18n/t'
 import type { Card, CardChange, CardKind } from '../api/cards'
-import { GOAL_HEARTBEAT_FIELD, GoalHeartbeatOption, MCP_SHARE_OFFER_FIELD, McpServerOptions, NoBody, OneCrewmateBody, ScheduleBody, type KindBodyProps } from './kindBodies'
+import { GOAL_HEARTBEAT_FIELD, GoalHeartbeatOption, HOOK_SCOPE_OFFER_FIELD, HookScopeOptions, MCP_SHARE_OFFER_FIELD, McpServerOptions, NoBody, OneCrewmateBody, ScheduleBody, type KindBodyProps } from './kindBodies'
 import { ImportFilesBody } from './ImportFilesBody'
 import { MEMORY_ROW_FIELD, MemoryChangesBody, memoryCounts } from './MemoryChangesBody'
 import { cardTimezone, fmtOneShot, isOneShot } from './oneShot'
@@ -192,6 +192,13 @@ export const CARD_REGISTRY: Record<CardKind, CardKindSpec> = {
     riskNote: () => i18nT('components.changeCards.risk_workflow'),
     pressNote: () => i18nT('components.changeCards.press_workflow_update'), Body: NoBody,
   },
+  'hook.create': {
+    icon: Anchor, label: () => i18nT('components.changeCards.kind_hook_create'),
+    primary: () => i18nT('components.changeCards.primary_hook_create'),
+    riskNote: () => i18nT('components.changeCards.risk_hook'),
+    reasonLabel: () => i18nT('components.changeCards.reason_why'),
+    Body: NoBody, Option: HookScopeOptions,
+  },
 }
 
 /** A kind the dashboard does not know renders nothing actionable. */
@@ -282,6 +289,9 @@ export function cardTitle(card: Pick<Card, 'kind' | 'params' | 'title' | 'change
     if (deleted) return i18nT('components.changeCards.title_crewmate_memory_delete', { name: who, n: deleted })
     return i18nT('components.changeCards.title_crewmate_memory_edit', { name: who, n: edited })
   }
+  if (card.kind === 'hook.create' && typeof card.params?.name === 'string') {
+    return i18nT('components.changeCards.title_hook_create', { name: card.params.name })
+  }
   const server = card.kind === 'mcp.server' ? mcpServerTitle(card.params) : null
   if (server) return server
   const list = listOp(card)
@@ -334,6 +344,8 @@ export function cardChanges(card: Pick<Card, 'kind' | 'params' | 'changes'> & Pa
   if (card.kind === 'crewmate.goal') return card.changes.filter(c => c.field !== GOAL_HEARTBEAT_FIELD)
   // An MCP server card's sharing offer is drawn as its option (McpServerOptions).
   if (card.kind === 'mcp.server') return card.changes.filter(c => c.field !== MCP_SHARE_OFFER_FIELD)
+  // A hook card's scope offer is drawn as its tick boxes (HookScopeOptions).
+  if (card.kind === 'hook.create') return card.changes.filter(c => c.field !== HOOK_SCOPE_OFFER_FIELD)
   // A memory card's rows are drawn as its ticked list (MemoryChangesBody).
   if (card.kind === 'crewmate.memory') return card.changes.filter(c => c.field !== MEMORY_ROW_FIELD)
   const wording = listOp(card)?.wording

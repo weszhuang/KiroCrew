@@ -640,6 +640,10 @@ async def run_script_hook(
         )
 
 
+class HookChanged(Exception):
+    """A conditional delete found the hook edited since the settings it was given."""
+
+
 class ScriptHookStore:
     """Persist script hooks to ~/.kiro/crew/hooks.json."""
 
@@ -980,8 +984,15 @@ class ScriptHookStore:
             self._save()
         return hook
 
-    def delete(self, hook_id: str) -> bool:
+    def delete(self, hook_id: str, if_unchanged: dict | None = None) -> bool:
+        """Delete *hook_id*. With *if_unchanged*, only while the hook still has those
+        settings (checked under the store's lock): otherwise :class:`HookChanged`."""
         with self._mutex, self._atomic_mutation():
+            if if_unchanged is not None and hook_id in self._hooks:
+                from kiro_crew.change_card_hook import hook_settings
+
+                if hook_settings(self._hooks[hook_id]) != hook_settings(if_unchanged):
+                    raise HookChanged(hook_id)
             if hook_id in self._hooks:
                 del self._hooks[hook_id]
                 self._save()

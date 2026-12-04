@@ -201,6 +201,7 @@ from kiro_crew.hook_runtime.safe_reads import (  # noqa: F401
     validate_file_path,
 )
 from kiro_crew.hook_runtime.script_hooks import (  # noqa: F401
+    HookChanged,
     ScriptHookResult,
     ScriptHookStore,
     _apply_scope,

@@ -41,6 +41,7 @@ import urllib.parse
 from typing import TYPE_CHECKING, Any
 
 from kiro_crew import _facade_mirror
+from kiro_crew import change_card_hook as _hook_kind
 from kiro_crew import change_card_mcp_server as _mcp_server_kind
 from kiro_crew import change_card_memory as _memory_kind
 from kiro_crew import guide_catalog
@@ -164,6 +165,13 @@ def extract_evidence(
     if kind == _mcp_server_kind.KIND_MCP_SERVER:
         # The launch the sharing step approves: read by the step before it.
         return pick("expected_launch")
+    if kind == _hook_kind.KIND_HOOK_CREATE:
+        # The hook the press made: its Undo deletes that one, by id.
+        hook_id = _hook_kind.created_hook_id(data)
+        if not hook_id:
+            return {}
+        # The settings it was created with: the Undo deletes it only while they hold.
+        return {"id": hook_id, "settings": _hook_kind.created_hook_settings(data)}
     if kind == _memory_kind.KIND_CREWMATE_MEMORY:
         # A group's preview returns the signed selection its apply step sends back.
         return pick("preview_id", "changed_count")
@@ -262,6 +270,11 @@ def _build_undo(
         if not job_id:
             return None, "identity_unknown"
         return [step("DELETE", f"/api/crons/{_q(str(job_id))}")], None
+    if kind == _hook_kind.KIND_HOOK_CREATE:
+        hook_id = ev(0).get("id")
+        if not hook_id:
+            return None, "identity_unknown"
+        return [step("DELETE", f"/api/hooks/{_q(str(hook_id))}")], None
     if kind == KIND_CREWMATE_IMPORT:
         return import_undo(p, evidence, applied_steps), None
     if kind in CREWMATE_CREATING_KINDS:
@@ -698,6 +711,8 @@ HOOKED_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("PATCH", "/api/workflows/definitions/{workflow_ref}"),
         ("POST", _memory_kind.PREVIEW_ROUTE),
         ("POST", _memory_kind.APPLY_ROUTE),
+        ("POST", "/api/hooks"),
+        ("DELETE", "/api/hooks/{hook_id}"),
     }
 )
 #: The folder PATCH is hooked only so a ``folder.steering`` card can be applied
@@ -737,6 +752,9 @@ MEMORY_ROUTES: frozenset[tuple[str, str]] = HOOKED_ROUTES - {
     # writes its own audit and its own memory events.
     ("POST", _memory_kind.PREVIEW_ROUTE),
     ("POST", _memory_kind.APPLY_ROUTE),
+    # A hook is a command the gateway runs: code, never a memory line.
+    ("POST", "/api/hooks"),
+    ("DELETE", "/api/hooks/{hook_id}"),
 }
 
 
@@ -793,6 +811,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         GATEWAY_RESOLVED_KINDS,
         HEARTBEAT_HOURS_KEY,
         KIND_CREWMATE_MEMORY,
+        KIND_HOOK_CREATE,
         KIND_MCP_SERVER,
         KIND_PROJECT_MCP_SERVER,
         KIND_SCHEDULE_UPDATE,

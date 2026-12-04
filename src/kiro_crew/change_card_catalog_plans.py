@@ -23,6 +23,7 @@ import shlex
 import urllib.parse
 from typing import Any
 
+from kiro_crew import change_card_hook as _hook_kind
 from kiro_crew import change_card_memory as _memory_kind
 from kiro_crew import guide_catalog
 from kiro_crew import mate_capability_catalog as _mate_catalog
@@ -925,6 +926,8 @@ def build_preview(
         from kiro_crew.change_card_mcp_server import build_preview as _mcp_server_preview
 
         _mcp_server_preview(p, snapshot, out)
+    elif kind == _hook_kind.KIND_HOOK_CREATE:
+        _hook_kind.build_preview(p, snapshot, out)
     elif kind == KIND_PROJECT_MCP_SERVER:
         from kiro_crew.change_card_project_mcp import build_preview as _project_mcp_preview
 

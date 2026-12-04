@@ -16,7 +16,7 @@ import { Btn } from '../components/ui'
 import ErrorNotice from '../components/ErrorNotice'
 import { i18nT } from '../i18n/t'
 import { fmtRelative, fmtUnit, toDate, type FormatUnit } from '../i18n/format'
-import { cardsApi, CARD_FINISHED_STATUSES, WORKFLOW_DEFINITIONS_QUERY_KEY, type Card } from '../api/cards'
+import { cardsApi, CARD_FINISHED_STATUSES, HOOKS_QUERY_KEY, WORKFLOW_DEFINITIONS_QUERY_KEY, type Card } from '../api/cards'
 import { CardChanges, reachNames } from './CardChanges'
 import { cardChanges, cardTitle, FALLBACK_ICON, isToolAccessCard, scopeRepeatsTitle, specFor } from './cardRegistry'
 import { oneShotRunAt } from './oneShot'
@@ -244,6 +244,8 @@ export default function ChangeCard({ card, store, refresh, remove }: ChangeCardP
       if (GOALS_CARD_KINDS.has(card.kind)) void queryClient.invalidateQueries({ queryKey: MEMBER_GOALS_QUERY_PREFIX })
       // A workflow card saves into the library an open Workflows tab is listing.
       if (card.kind.startsWith('workflow.')) void queryClient.invalidateQueries({ queryKey: WORKFLOW_DEFINITIONS_QUERY_KEY })
+      // A hook card creates or deletes a hook an open Hooks tab is listing.
+      if (card.kind === 'hook.create') void queryClient.invalidateQueries({ queryKey: HOOKS_QUERY_KEY })
     }
   }, [running, runAt, stranded, card, inputs, reload, store, refresh, queryClient])
 

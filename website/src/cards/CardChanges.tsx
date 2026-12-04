@@ -47,6 +47,9 @@ export const FIELD_LABELS: Record<string, () => string> = {
   workflow_command: () => i18nT('components.changeCards.field_workflow_command'),
   workflow_source: () => i18nT('components.changeCards.field_workflow_source'),
   workflow_diff: () => i18nT('components.changeCards.field_workflow_diff'),
+  hook_matcher: () => i18nT('components.changeCards.field_hook_matcher'),
+  hook_command: () => i18nT('components.changeCards.field_hook_command'),
+  hook_does: () => i18nT('components.changeCards.field_hook_does'),
 }
 
 /** The import rows whose text the crewmate reads every turn: shown whole, line breaks kept. */
@@ -164,6 +167,36 @@ function ScriptDiff({ diff }: { diff: string }) {
   )
 }
 
+/** Shell punctuation a long command may break after when no space is near. */
+const COMMAND_BREAK_AFTER = /([/|;&,=:(])/
+
+/** *line* with a break opportunity (`<wbr>`) after each shell punctuation mark. A
+ *  `<wbr>` adds no character, so copying the command gets exactly its text. */
+function commandBreaks(line: string) {
+  const parts = line.split(COMMAND_BREAK_AFTER)
+  return parts.map((part, i) => (i % 2 === 1 ? <span key={i}>{part}<wbr /></span> : part))
+}
+
+/** A hook card's command, wrapped: every character stays in view, a source line
+ *  keeps one number, and a wrapped part hangs two columns in so it reads as the
+ *  same line continuing, not a new one. A line wraps at spaces and after shell
+ *  punctuation first; it breaks inside a word only when one word is wider than the
+ *  line (`overflow-wrap: anywhere`). */
+function WrappedScriptBlock({ source }: { source: string }) {
+  return (
+    <pre data-testid="change-card-code" data-wrapped="" className="m-0 mt-1 rounded bg-bg-hover py-1 font-mono text-[12px] leading-4">
+      {source.split('\n').map((line, i) => (
+        <span key={i} data-testid="change-card-code-line" className="flex">
+          <span aria-hidden="true" data-testid="change-card-line-number" className="w-[5ch] shrink-0 select-none border-r border-border pr-1 text-right text-muted">
+            {i + 1}
+          </span>
+          <span data-testid="change-card-line-text" className="min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere] pl-[calc(0.5rem+2ch)] [text-indent:-2ch]">{line ? commandBreaks(line) : '\u00a0'}</span>
+        </span>
+      ))}
+    </pre>
+  )
+}
+
 /** A workflow card's whole script, one numbered row per source line, so how many
  *  lines there are and where each starts is read off the gutter, not the wrapping. */
 function ScriptBlock({ source }: { source: string }) {
@@ -276,10 +309,17 @@ export function changeLabel(c: CardChange): string {
   return (c.field && FIELD_LABELS[c.field]?.()) || c.label
 }
 
+/** A matcher made only of plain tool names joined by `|`. */
+const MATCHER_ALTERNATIVES = /^[\w@.-]+(\|[\w@.-]+)+$/
+
 /** A row's value as the Schedule page would show it: cron reads as a clock and
  *  days, plus the recurrence the card must always state. */
 function changeValue(c: CardChange, v: unknown): string {
   if (c.field === 'cron_expr' && typeof v === 'string') return fmtCardCron(v)
+  // A hook's empty matcher means it runs before every tool call.
+  if (c.field === 'hook_matcher' && v === '') return i18nT('components.changeCards.hook_matcher_all')
+  // Plain tool names joined by `|` are alternatives: read them as "a or b", not as code.
+  if (c.field === 'hook_matcher' && typeof v === 'string' && MATCHER_ALTERNATIVES.test(v)) return fmtList(v.split('|'), { type: 'disjunction' })
   // A crewmate's own "may request tools" flag: on or off, never a raw boolean.
   if (c.field === 'dynamic_capabilities' && typeof v === 'boolean') return i18nT(v ? 'components.changeCards.tool_access_allowed' : 'components.changeCards.tool_access_not_allowed')
   // An effort level is a code identifier on the wire; "" is the inherit
@@ -415,6 +455,8 @@ function ChangeRow({ c }: { c: CardChange }) {
         </ul>
       ) : c.field === 'workflow_diff' && typeof c.after === 'string' ? (
         <ScriptDiff diff={c.after} />
+      ) : c.field === 'hook_command' && typeof c.after === 'string' ? (
+        <WrappedScriptBlock source={c.after} />
       ) : c.field && CODE_FIELDS.has(c.field) && typeof c.after === 'string' ? (
         <ScriptBlock source={c.after} />
       ) : (c.before !== undefined || c.after !== undefined) && (

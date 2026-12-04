@@ -196,6 +196,21 @@ async def api_hooks_create(request: web.Request) -> web.Response:
     except ValidationError as exc:
         return web.json_response({"error": str(exc), "code": "invalid_hook"}, status=400)
 
+    from kiro_crew.dashboard.handlers.request_hook import REQ_CARD_HOOK_CREATE
+
+    if request.get(REQ_CARD_HOOK_CREATE) is True:
+        from kiro_crew.hook_scope import normalize_folder
+
+        folder = str(validated.get("scope_folder") or "")
+        if folder and await asyncio.to_thread(normalize_folder, folder) != folder:
+            # The folder now resolves elsewhere than the card showed: store nothing.
+            return web.json_response(
+                {
+                    "error": "the folder on the card now resolves to another path",
+                    "code": "folder_moved",
+                },
+                status=409,
+            )
     try:
         hook = await _mutate_hook_store(store.create, validated)
     except _StoreUnavailable:
@@ -238,11 +253,28 @@ async def api_hook_detail(request: web.Request) -> web.Response:
     store = _get_hook_store(request.app["state"])
     hook_id = request.match_info["hook_id"]
     if request.method == "DELETE":
+        from kiro_crew.hooks import HookChanged
+
+        from kiro_crew.dashboard.handlers.request_hook import REQ_CARD_UNDO_HOOK_EXPECT
+
         hook = store.get(hook_id)
+        # A card's Undo step carries the settings the press created the hook with
+        # (``_arm_card_undo_cron_guard``); the delete holds only while they still do.
+        if_unchanged = request.get(REQ_CARD_UNDO_HOOK_EXPECT)
         try:
-            deleted = await _mutate_hook_store(store.delete, hook_id)
+            deleted = await _mutate_hook_store(
+                functools.partial(store.delete, if_unchanged=if_unchanged), hook_id
+            )
         except _StoreUnavailable:
             return _store_unavailable_response()
+        except HookChanged:
+            return web.json_response(
+                {
+                    "error": "this hook was edited after the card created it",
+                    "code": "changed_since_apply",
+                },
+                status=409,
+            )
         if deleted:
             _sel().log_api_access(
                 caller=request.get("user", "dashboard"),
