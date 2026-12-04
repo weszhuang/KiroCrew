@@ -268,6 +268,12 @@ the gateway's no-follow read cut at a byte count, which refuses a hardlinked fil
 judges a link by its real target as the whole-file read does; and
 ``vetted_executable``, the gateway's provenance check of an executable the app found,
 which only refuses and runs nothing.
+
+Level 47 adds ``permissions.slack`` (shown at install, held on an update that adds it)
+and ``ctx.slack``: an app posts and edits only its own messages, only in a channel the
+owner configured under ``slack.channels``, and links a thread it started only to a live
+chat slot of its own, each call checked against the grant and audited; and the backend
+SDK's ``AppSlackRefused`` and ``AppSlackUnavailable``, the two classes it raises.
 """
 
-APP_SDK_LEVEL = 46
+APP_SDK_LEVEL = 47

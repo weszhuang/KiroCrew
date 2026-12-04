@@ -2601,6 +2601,47 @@ both from a route the owner gate protects (`ctx.require_owner`), since the names
 person's own configuration. On a host without the seam, show no MCP section rather than
 read the Gateway's MCP files yourself.
 
+### Slack (`ctx.slack`)
+
+Level 47. Your app's own messages in the team's Slack, through the Gateway's Slack
+connection, so your app holds no Slack token: post one, edit it as things change, reply
+under it, and link its thread to a chat slot of your own so a reply there reaches that
+chat. Declare [`permissions.slack`](manifest-reference.md) as `true`; the trust prompt and
+the CLI's install summary show it, an update that adds it waits for the owner's approval
+on your app's page, and `ctx.slack` is `None` without it. Every call checks the
+declaration, the owner's approval and the owner's enable again.
+
+```python
+async def publish(ctx, channel, incident):
+    slack = getattr(ctx, "slack", None)
+    if slack is None:
+        return ""  # an older host, or not declared
+    if not await asyncio.to_thread(slack.allows_channel, channel):
+        return ""  # ask the owner to add the channel in Settings > Slack
+    if incident.ts:
+        await slack.update(channel, incident.ts, text=incident.summary)
+        return incident.ts
+    return await slack.post(channel, incident.summary)
+```
+
+| Method | Returns | Description |
+|---|---|---|
+| `available()` | `bool` | Whether a post could go out now: the grant holds and the Gateway is connected to Slack. Blocking (it reads the grant): call it through `asyncio.to_thread` on the event loop |
+| `allows_channel(channel)` | `bool` | Whether *channel* (a channel id such as `C0123456789`) is one the owner set up for Kiro Crew in Settings > Slack (a key of `slack.channels`). Blocking (it reads the config) |
+| `await post(channel, text, *, blocks=None, thread_ts=None)` | `str` | Posts *text*, with Block Kit *blocks* when given, in *channel*, and returns the new message's timestamp (`""` when Slack answered with none). *thread_ts* replies under a thread, and must be one of your app's own messages. The Gateway redacts the text and every string in the blocks first |
+| `await update(channel, ts, *, text, blocks=None)` | `None` | Edits *ts*, which must be a message your app posted through `post` |
+| `await link_thread(slot_key, channel, thread_ts)` | `None` | Routes the replies in your thread *thread_ts* to *slot_key*, which must be a live chat slot your app owns ([chat slots](#chat-slots-ctxchat_slots)) |
+
+A refused call raises `AppSlackRefused` (a `PermissionError`; import it from
+`kiro_crew.apps.backend_sdk`) before anything reaches Slack, with `code`
+`"channel_not_configured"`, `"not_own_message"`, `"not_own_slot"`, `"invalid_argument"`,
+`"not_declared"`, `"not_approved"` or `"not_enabled"`. With no Slack connection a call
+raises `AppSlackUnavailable` (a `RuntimeError`), and a Slack API failure raises what the
+Slack client raised. Only messages your app posted through `post` count as its own, for
+90 days and up to the newest 4,096; a message your app posted some other way is not one,
+so post a new one. Every post, edit and link writes one Security Event Log row under your
+app, a refusal as a denial. Text is at most 40,000 characters and blocks at most 50.
+
 ### GitHub CLI (`ctx.github_cli`)
 
 Level 32. The Gateway runs `gh` for your app with the person's `gh` login, so your app
@@ -3870,7 +3911,9 @@ and level 42 adds `ChatPanel`'s [`hide`](#native-chat-panel), and level 43 adds
 the pool's [tool allowlist and step and credit caps](#a-tasks-limits-level-43), and level 44 adds
 [unattended tasks](#unattended-tasks-level-44), and level 45 adds
 `ChatPanel`'s [`onStatus`](#native-chat-panel), and level 46 adds
-the backend SDK's `read_prefix_nofollow` and `vetted_executable`;
+the backend SDK's `read_prefix_nofollow` and `vetted_executable`, and level 47 adds
+`permissions.slack` with [Slack](#slack-ctxslack) and the backend SDK's `AppSlackRefused`
+and `AppSlackUnavailable`;
 each level
 includes every level below it. Several seams
 share level 7, three share level 8, level 10 is shared by the seams of the batch it

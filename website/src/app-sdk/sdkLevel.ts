@@ -167,5 +167,10 @@
  * Level 46 adds two backend SDK reads (a no-follow read of a file's first bytes that
  * refuses a hardlinked file, and the host's refuse-only provenance check of an
  * executable); the dashboard gains nothing at that level.
+ *
+ * Level 47 adds the backend's `ctx.slack`, granted by `permissions.slack`, which the trust
+ * prompt shows and the app's page holds when an update adds it: the app's own messages in
+ * a Slack channel the owner configured, and a thread link to its own chat; a page gains
+ * nothing at that level.
  */
-export const APP_SDK_LEVEL = 46
+export const APP_SDK_LEVEL = 47
