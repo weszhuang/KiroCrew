@@ -752,7 +752,7 @@ class TestRouteDeadline:
         finally:
             embedding_work.set(previous)
 
-    def _answer_under(self, tier, work, run_here):
+    def _answer_under(self, tier, work, run_here, on_accept=None):
         import asyncio
 
         from kiro_crew.embeddings_settings import embedding_work
@@ -766,6 +766,7 @@ class TestRouteDeadline:
                 "member-stub",
                 "q",
                 run_here=run_here,
+                on_accept=on_accept,
                 cap=3000,
                 project_dir=None,
                 keep=None,
@@ -885,11 +886,14 @@ class TestRouteDeadline:
             (pid,) = pool.pids()
             # The attempt gets 1.5 s; the child answers only once the gate opens.
             work = self._with_work(rp2.LOCAL_RESERVE_SECS + 1.5)
-            assert self._answer_under(tier, work, here) == {"from": "gateway"}
+            accepted: list[int] = []
+            got = self._answer_under(tier, work, here, on_accept=lambda: accepted.append(1))
+            assert got == {"from": "gateway"}
             assert pool.counts()["busy"] == 1, "the child is still running its job"
             gate.write_text("go")
             assert _until(lambda: pool.counts()["idle"] == 1)
             assert pool.pids() == [pid] and pool._failures == 0
+            assert accepted == [], "a late answer's decision is never taken"
         finally:
             pool.close()
 
