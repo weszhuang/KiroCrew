@@ -1188,7 +1188,7 @@ export default function CanvasEditor({ canvas: stored, onChange: save, readOnly 
         return (
         <CanvasContextMenu x={menu.x} y={menu.y} bounds={{ w: root.current?.clientWidth ?? 9999, h: root.current?.clientHeight ?? 9999 }}
           hasSelection={menu.ids.length > 0} canEdit={menu.ids.some(id => !canvas.shapes.find(s => s.id === id)?.locked)} canPaste={!!canvasClipboard} anyLocked={canvas.shapes.some(s => s.locked)}
-          canSetDefault={!!menuDefaults?.canSet} canResetDefault={!!menuDefaults?.canReset}
+          canStyle={canvas.shapes.some(s => menu.ids.includes(s.id) && !s.locked && s.kind !== 'section')} canSetDefault={!!menuDefaults?.canSet} canResetDefault={!!menuDefaults?.canReset}
           onAction={a => runAction(a, menu.ids, menu.at)} onClose={() => { closeMenu(); root.current?.focus({ preventScroll: true }) }} />
         )
       })()}
