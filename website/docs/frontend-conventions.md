@@ -889,6 +889,11 @@ Two habits belong to the same concern:
 - **Subscribe narrowly.** A selector returning a whole map re-renders its
   component on any write to any member; pass `shallowEqual` when the component
   only reads members out of it, as the sidebar does for `slotStatusDetail`.
+  A component that reads only a few fields of each member selects the map with
+  an equality over exactly those fields, so a streamed frame that moves nothing
+  else does not wake it (the side panel's Dashboard does this for sub-agents and
+  workflow runs, and types its input as a `Pick` over the same field list, so a
+  new read outside it fails to compile).
 - **Don't re-rank a list on mid-turn activity.** An ordering key should move on
   settled events only, or rows swap under the pointer while several sessions work.
 
