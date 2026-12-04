@@ -373,6 +373,7 @@ scrolled out of view, or in a host tab that is not active) reads nothing.
 | `renderers` | `readonly MessageRenderer[]` | none | Transcript row renderers, handed to the embed's `ChatMessageList` and merged over the built-ins (see [Restyling rows](#restyling-rows)). |
 | `proseFences` | `readonly string[]` | none | Fence tags the transcript draws wrapped, as it draws `markdown` and `text` fences. The tag is the first word of the info string, matched without regard to case. Use it for a fence your app defines for prose or a record, such as a proposed reply. Other fences keep their horizontal scroll. |
 | `onRead` | `(read: ChatEmbedRead) => void` | none | Called once for each read of the session that lands, from a push signal or a poll, and never for a failed read (see [Knowing a read landed](#knowing-a-read-landed)). |
+| `onCloseOffer` | `(label: string) => void` | none | Handles a reply's close offer (`<!-- option-action:close=<label> -->`). With it set, the embed shows the offer's "Close session" chip after the other chips, and one click calls it with the label. The embed never closes the session, sends no text and never calls `onSend`: your app decides what close means (end the session, archive it, hide the panel), and asks first if that cannot be undone. A note chip's pick spends the offer, and no chip shows while a turn runs. Without it the embed shows no close chip. A host before `APP_SDK_LEVEL` 47 never calls it (level 47). |
 
 ### Knowing a read landed
 
@@ -467,7 +468,7 @@ const HIDE: ChatEmbedHideKey[] = ['header', 'stop', 'toolDetails']
 | `stop` | The Stop button and its hints. Send stays in its place: it is disabled while the draft is empty and queues a typed draft. The user then has no way to halt a running turn from the embed, so hide it only where the host offers its own stop or turns are short. |
 | `queue` | The queued-message cards above the composer. A message sent while the agent works is still queued; it shows once the turn reaches it. Until then nothing in the embed shows it was kept, so a user may send it again; hide it only where the host shows its own pending state or sends while idle. The sub-agent delivery progress line ("N sub-agent results ready") sits in the same strip, so it goes away too. |
 | `toolDetails` | The panel a tool row opens on click. Each tool row stays as a status pill. An open panel closes when the key is added and stays closed when the key is removed. |
-| `followUps` | The follow-up suggestion chips above the composer, the note chip included. |
+| `followUps` | The follow-up suggestion chips above the composer, the note chip and the close chip included. |
 
 Any other string is a type error. Hiding only removes: it never shows a part
 the app has no grant for (`attach` still needs `/api/upload/file`, approvals
@@ -3870,7 +3871,8 @@ and level 42 adds `ChatPanel`'s [`hide`](#native-chat-panel), and level 43 adds
 the pool's [tool allowlist and step and credit caps](#a-tasks-limits-level-43), and level 44 adds
 [unattended tasks](#unattended-tasks-level-44), and level 45 adds
 `ChatPanel`'s [`onStatus`](#native-chat-panel), and level 46 adds
-the backend SDK's `read_prefix_nofollow` and `vetted_executable`;
+the backend SDK's `read_prefix_nofollow` and `vetted_executable`, and level 47 adds
+`ChatEmbed`'s `onCloseOffer`;
 each level
 includes every level below it. Several seams
 share level 7, three share level 8, level 10 is shared by the seams of the batch it

@@ -241,6 +241,13 @@ export interface ChatEmbedProps {
    * `at`. A host uses it to hold a card until a read newer than the moment it opened.
    */
   onRead?: (read: ChatEmbedRead) => void
+  /**
+   * Handles a reply's `<!-- option-action:close=<label> -->` offer: set, the embed shows
+   * its "Close session" chip and one click calls this with the label. The embed closes
+   * nothing and never calls `onSend`; what close means, and asking first, is the app's.
+   * Omitted, no close chip shows.
+   */
+  onCloseOffer?: (label: string) => void
 }
 
 /** What `onRead` reports about one landed read. */
@@ -465,6 +472,7 @@ function ChatEmbed({
   renderers,
   proseFences,
   onRead,
+  onCloseOffer,
 }: ChatEmbedProps) {
   const api = useAppApi()
   const hidden = (key: ChatEmbedHideKey) => hide?.includes(key) === true
@@ -804,7 +812,7 @@ function ChatEmbed({
    *  route (see EmbedQuestionCard). While one is up the follow-up chips stand
    *  down, as on every other surface. */
   const { pending: pendingQuestion, loadFailed: questionLoadFailed } = useEmbedPendingQuestion(api, slotKey, running)
-  const { followUpOptions: offeredOptions, followUpMulti, followUpSourceKey, followUpNotes: offeredNotes } = useMemo(
+  const { followUpOptions: offeredOptions, followUpMulti, followUpSourceKey, followUpNotes: offeredNotes, followUpAction: offeredAction } = useMemo(
     () => deriveFollowUpOptions(messages, running, !!pendingQuestion),
     [messages, running, pendingQuestion]
   )
@@ -812,6 +820,8 @@ function ChatEmbed({
   const noteChips = useEmbedNoteChips(api, slotKey, followUpSourceKey)
   const followUpOptions = noteChips.spent ? NO_FOLLOW_UPS : offeredOptions
   const followUpNotes = noteChips.spent ? NO_FOLLOW_UPS : offeredNotes
+  // The host owns the session's lifetime, so the close is offered only to a host that handles it.
+  const followUpAction = onCloseOffer && !noteChips.spent ? offeredAction : null
 
   /** The composer's draft behaviour, owned by the chat SDK rather than by this file —
    *  see useComposerDraft's own docs. Picking a follow-up option edits the draft
@@ -1608,7 +1618,7 @@ function ChatEmbed({
         </div>
       )}
 
-      {!hidden('followUps') && (followUpOptions.length > 0 || followUpNotes.length > 0) && (
+      {!hidden('followUps') && (followUpOptions.length > 0 || followUpNotes.length > 0 || followUpAction !== null) && (
         <div className={`shrink-0 px-3 ${frameless ? '' : 'bg-bg-accent'}`}>
           <FollowUpBar
             options={followUpOptions}
@@ -1619,6 +1629,8 @@ function ChatEmbed({
             actionScope={slotKey}
             notes={followUpNotes}
             onNote={noteChips.postNote}
+            action={followUpAction}
+            onAction={onCloseOffer ? a => onCloseOffer(a.label) : undefined}
           />
         </div>
       )}

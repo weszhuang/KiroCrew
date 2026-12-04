@@ -8787,7 +8787,8 @@ level 43 adds the pool's tool allowlist, step and credit caps and the credits an
 level 44 adds `permissions.unattended`, an app's own agents' pooled tasks approved without
 a prompt only inside their allowlist and work dir and never asked (§32a, §36);
 level 45 adds `ChatPanel`'s `onStatus` (Embedded chat `hide`, its `ChatPanel` status paragraph);
-level 46 adds the backend SDK's `read_prefix_nofollow` and `vetted_executable` (§40).
+level 46 adds the backend SDK's `read_prefix_nofollow` and `vetted_executable` (§40);
+level 47 adds `ChatEmbed`'s `onCloseOffer`, which hands a reply's close offer to the app.
 Several seams
 share level 7, three share level 8, the open batch that level 10 starts shares level 10, and the backend SDK
 batches share levels 14, 17, 18, 21, 22, 24, 26, 27 and 46, so an app that needs one

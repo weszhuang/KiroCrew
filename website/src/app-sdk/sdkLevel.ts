@@ -167,5 +167,8 @@
  * Level 46 adds two backend SDK reads (a no-follow read of a file's first bytes that
  * refuses a hardlinked file, and the host's refuse-only provenance check of an
  * executable); the dashboard gains nothing at that level.
+ *
+ * Level 47 adds `ChatEmbed`'s `onCloseOffer` prop: with it set, a reply's close offer
+ * shows its chip in the embed and a click hands the label to the app.
  */
-export const APP_SDK_LEVEL = 46
+export const APP_SDK_LEVEL = 47

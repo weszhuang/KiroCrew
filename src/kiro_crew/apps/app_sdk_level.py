@@ -268,6 +268,9 @@ the gateway's no-follow read cut at a byte count, which refuses a hardlinked fil
 judges a link by its real target as the whole-file read does; and
 ``vetted_executable``, the gateway's provenance check of an executable the app found,
 which only refuses and runs nothing.
+
+Level 47 adds the dashboard SDK's ``ChatEmbed`` ``onCloseOffer`` prop, which hands a
+reply's close offer to the app; the backend gains nothing at that level.
 """
 
-APP_SDK_LEVEL = 46
+APP_SDK_LEVEL = 47
