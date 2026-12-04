@@ -341,10 +341,6 @@ class JobLost(ChildUnavailable):
     """The child died, hung past its deadline, or closed its pipe during a job."""
 
 
-class JobTimedOut(JobLost):
-    """The job ran past the timeout it was given."""
-
-
 def spawn_child(
     max_rss_mb: int,
     *,
@@ -416,7 +412,7 @@ def exchange(
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise JobTimedOut(f"job exceeded {timeout:.1f} s")
+            raise JobLost(f"job exceeded {timeout:.0f} s")
         try:
             frame = conn.inbox.get(timeout=min(remaining, 5.0))
         except queue.Empty:

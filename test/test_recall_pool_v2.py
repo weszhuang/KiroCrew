@@ -118,6 +118,13 @@ def _warm_pool(tier, name: str) -> rp2.StorePool:
     return pool
 
 
+def _child(tier, *args, **kwargs) -> dict:
+    """A child's answer, taken by the gateway as ``answer`` takes it."""
+    got = rp2.in_child(tier, *args, **kwargs)
+    assert got is not None, "no child answered"
+    return rp2.accept(tier, got)
+
+
 def _in_gateway(tier, **kwargs) -> dict:
     return tier.recall(QUERY, cap=3000, conversation_id="conv-1", **kwargs)
 
@@ -138,7 +145,7 @@ class TestEndToEnd:
         _warm_pool(alice, "member-alice")
         _forbid_gateway(alice, monkeypatch)
         got = [
-            rp2.in_child(
+            _child(
                 alice,
                 "member-alice",
                 QUERY,
@@ -165,7 +172,7 @@ class TestEndToEnd:
         expected = _in_gateway(alice, keep=keep)
         _warm_pool(alice, "member-alice")
         _forbid_gateway(alice, monkeypatch)
-        got = rp2.in_child(
+        got = _child(
             alice,
             "member-alice",
             QUERY,
@@ -185,7 +192,7 @@ class TestEndToEnd:
         _warm_pool(alice, "member-alice")
         _forbid_gateway(alice, monkeypatch)
         with memory_usage.collect() as got:
-            rp2.in_child(
+            _child(
                 alice,
                 "member-alice",
                 QUERY,
@@ -208,7 +215,7 @@ class TestEndToEnd:
         _warm_pool(alice, "member-alice")
         _forbid_gateway(alice, monkeypatch)
         with injection_receipts.collect() as got:
-            rp2.in_child(
+            _child(
                 alice,
                 "member-alice",
                 QUERY,
@@ -228,7 +235,7 @@ class TestEndToEnd:
         alice.set_semantic("project.deploy.region", "kubernetes rollout in eu-west", 0.9, "user")
         expected = _in_gateway(alice)
         _forbid_gateway(alice, monkeypatch)
-        got = rp2.in_child(
+        got = _child(
             alice,
             "member-alice",
             QUERY,
@@ -402,7 +409,7 @@ def _call(tier) -> dict:
     got = rp2.in_child(
         tier, "member-stub", "q", cap=3000, project_dir=None, keep=None, conversation_id=""
     )
-    return got if got is not None else tier.recall("q")
+    return rp2.accept(tier, got) if got is not None else tier.recall("q")
 
 
 class TestColdAndLost:
@@ -716,22 +723,24 @@ def test_answer_uses_the_child_and_never_the_gateway_threads(tmp_path, monkeypat
 
 
 class TestRouteDeadline:
-    """The child attempt ends in time for the gateway to answer before the route's
-    deadline: the budgets the code asks for are asserted, never elapsed time."""
+    """One recall's time: the route owns it, :func:`answer` splits it once, and the
+    child attempt reads only the attempt's share. Budgets are asserted, not time."""
 
-    def _in_child_with(self, tier, seconds_left: float):
+    def _with_work(self, seconds_left: float):
         import time
 
-        from kiro_crew.embeddings_settings import EmbeddingWork, embedding_work
+        from kiro_crew.embeddings_settings import EmbeddingWork
+
+        due = time.monotonic() + seconds_left
+        return EmbeddingWork(deadline=due)  # flake-ok: the route's deadline, as it sets it
+
+    def _in_child_under(self, tier, work):
+        from kiro_crew.embeddings_settings import embedding_work
 
         previous = embedding_work.get()
-        # The route's deadline, set the way the handler sets it.
-        due = time.monotonic() + seconds_left
-        work = EmbeddingWork(deadline=due)  # flake-ok: the handler's deadline
-        self._last_deadline, self._last_cancelled = work.deadline, work.cancelled
         embedding_work.set(work)
         try:
-            got = rp2.in_child(
+            return rp2.in_child(
                 tier,
                 "member-stub",
                 "q",
@@ -740,102 +749,120 @@ class TestRouteDeadline:
                 keep=None,
                 conversation_id="",
             )
-            assert embedding_work.get() is work, "the caller's own work is back"
-            return got
         finally:
             embedding_work.set(previous)
 
-    def test_the_wait_for_a_busy_child_ends_before_the_reserve(self, tmp_path, monkeypatch) -> None:
+    def _answer_under(self, tier, work, run_here):
+        import asyncio
+
+        from kiro_crew.embeddings_settings import embedding_work
+
+        rp2.ENABLED = True  # the per-test floor turns it off again
+
+        async def go():
+            embedding_work.set(work)
+            return await rp2.answer(
+                tier,
+                "member-stub",
+                "q",
+                run_here=run_here,
+                cap=3000,
+                project_dir=None,
+                keep=None,
+                conversation_id="",
+            )
+
+        return asyncio.run(go())
+
+    def test_the_wait_for_a_busy_child_leaves_time_for_a_job(self, tmp_path, monkeypatch) -> None:
         pool = _stub_pool(tmp_path, monkeypatch, _ANSWER)
         tier, _calls = _gateway_tier()
         asked: list[float] = []
         monkeypatch.setattr(pool, "acquire", lambda wait: asked.append(wait) or None)
         try:
-            assert self._in_child_with(tier, 3.5) is None
-            assert len(asked) == 1 and 0 <= asked[0] <= 3.5 - rp2.LOCAL_RESERVE_SECS
+            assert self._in_child_under(tier, self._with_work(3.5)) is None
+            assert len(asked) == 1 and 0 <= asked[0] <= 3.5 - rp2.MIN_JOB_SECS
         finally:
             pool.close()
 
-    def test_too_little_time_gives_the_child_back_unused(self, tmp_path, monkeypatch) -> None:
+    def test_too_little_time_starts_no_job(self, tmp_path, monkeypatch) -> None:
         pool = _stub_pool(tmp_path, monkeypatch, _ANSWER)
         tier, calls = _gateway_tier()
         try:
             pool.grow(1)
             assert _until(lambda: pool.counts()["idle"] == 1)
-            # 3.5 s left: the job would get 0.5 s, under MIN_JOB_SECS.
-            assert self._in_child_with(tier, 3.5) is None
-            assert pool.counts()["idle"] == 1 and pool._failures == 0
-            assert calls == []
+            assert self._in_child_under(tier, self._with_work(rp2.MIN_JOB_SECS / 2)) is None
+            assert pool.counts()["idle"] == 1 and pool._failures == 0 and calls == []
         finally:
             pool.close()
 
-    def test_a_job_cut_by_the_callers_deadline_starts_no_backoff(
-        self, tmp_path, monkeypatch
-    ) -> None:
-        body = """
-        if job.get("kind") == "warm_v2":
-            send({"op": "result", "id": job["id"], "ok": True})
-        else:
-            time.sleep(60)
-        """
-        pool = _stub_pool(tmp_path, monkeypatch, body)
-        tier, _calls = _gateway_tier()
-        try:
-            pool.grow(1)
-            assert _until(lambda: pool.counts()["idle"] == 1)
-            # 4.2 s left: the job gets 1.2 s, runs past it, and the child is stopped.
-            assert self._in_child_with(tier, 4.2) is None
-            assert pool._failures == 0 and pool._down_until == 0.0
-            assert pool.counts()["busy"] == 0
-        finally:
-            pool.close()
-
-    def test_callbacks_during_a_child_job_see_the_shortened_deadline(
+    def test_the_attempt_reads_the_route_deadline_less_the_reserve(
         self, tmp_path, monkeypatch
     ) -> None:
         from kiro_crew.embeddings_settings import embedding_work
 
         pool = _stub_pool(tmp_path, monkeypatch, _ANSWER)
         tier, _calls = _gateway_tier()
-        child = object()
         seen: list = []
+        monkeypatch.setattr(rp2, "in_child", lambda *a, **k: seen.append(embedding_work.get()))
+        work = self._with_work(8.0)
 
-        def run(got, job, serve, timeout, budget_bound):
-            seen.append(embedding_work.get())
-            raise rp2.ChildUnavailable("stalled")
+        async def here() -> dict:
+            assert embedding_work.get() is work, "the gateway answers on the route's own work"
+            return {"from": "gateway"}
 
-        monkeypatch.setattr(pool, "acquire", lambda wait: child)
-        monkeypatch.setattr(pool, "run", run)
-        previous = embedding_work.get()
         try:
-            assert self._in_child_with(tier, 8.0) is None
-            assert embedding_work.get() is previous
+            assert self._answer_under(tier, work, here) == {"from": "gateway"}
         finally:
             pool.close()
         (during,) = seen
-        assert during is not None
-        # The caller's work, LOCAL_RESERVE_SECS sooner, with its cancellation shared.
-        assert during.deadline == pytest.approx(
-            self._last_deadline - rp2.LOCAL_RESERVE_SECS, abs=1e-6
-        )
-        assert during.cancelled is self._last_cancelled
+        assert during.deadline == pytest.approx(work.deadline - rp2.LOCAL_RESERVE_SECS)
+        assert during.cancelled is work.cancelled
 
-    def test_a_child_job_ends_before_the_reserve(self, tmp_path, monkeypatch) -> None:
+    def test_under_the_minimum_the_gateway_answers_without_an_attempt(
+        self, tmp_path, monkeypatch
+    ) -> None:
         pool = _stub_pool(tmp_path, monkeypatch, _ANSWER)
         tier, _calls = _gateway_tier()
-        child = object()
-        budgets: list[float] = []
+        tried: list = []
+        monkeypatch.setattr(rp2, "in_child", lambda *a, **k: tried.append(1))
 
-        def run(got, job, serve, timeout, budget_bound):
-            assert got is child and budget_bound
-            budgets.append(timeout)
-            raise rp2.ChildUnavailable("stalled")
+        async def here() -> dict:
+            return {"from": "gateway"}
 
-        monkeypatch.setattr(pool, "acquire", lambda wait: child)
-        monkeypatch.setattr(pool, "run", run)
         try:
-            assert self._in_child_with(tier, 5.0) is None
-            assert len(budgets) == 1 and 0 < budgets[0] <= 5.0 - rp2.LOCAL_RESERVE_SECS
+            work = self._with_work(rp2.LOCAL_RESERVE_SECS + rp2.MIN_JOB_SECS / 2)
+            assert self._answer_under(tier, work, here) == {"from": "gateway"}
+            assert tried == []
+        finally:
+            pool.close()
+
+    def test_a_late_child_is_drained_not_killed(self, tmp_path, monkeypatch) -> None:
+        gate = tmp_path / "gate"
+        body = f"""
+        if job.get("kind") != "warm_v2":
+            import os
+            while not os.path.exists({str(gate)!r}):
+                time.sleep(0.01)
+        {_ANSWER}
+        """
+        pool = _stub_pool(tmp_path, monkeypatch, body)
+        tier, _calls = _gateway_tier()
+
+        async def here() -> dict:
+            return {"from": "gateway"}
+
+        try:
+            pool.grow(1)
+            assert _until(lambda: pool.counts()["idle"] == 1)
+            (pid,) = pool.pids()
+            # The attempt gets 1.5 s; the child answers only once the gate opens.
+            work = self._with_work(rp2.LOCAL_RESERVE_SECS + 1.5)
+            assert self._answer_under(tier, work, here) == {"from": "gateway"}
+            assert pool.counts()["busy"] == 1, "the child is still running its job"
+            gate.write_text("go")
+            assert _until(lambda: pool.counts()["idle"] == 1)
+            assert pool.pids() == [pid] and pool._failures == 0
         finally:
             pool.close()
 

@@ -381,14 +381,15 @@ async def api_memory_recall(request: web.Request) -> web.Response:
         ):
             result = {}
             if tier is not None:
-                keep = _memory_recall_keep(state, session, query, decision_pending, name)
                 recall_kwargs: dict[str, Any] = {
                     "cap": 3000,
                     "project_dir": str(project) if project else None,
-                    "keep": keep,
                     "conversation_id": session,
                 }
                 filter_kwargs: dict[str, Any] = {} if filters is None else {"filters": filters}
+                # A child attempt holds its decision apart: it may finish after the
+                # gateway answered instead, and only the answer returned is committed.
+                attempt_pending: list = []
                 # A V2 member store's recall runs in a recall-pool child when one is
                 # warm (`recall_pool_v2`); every other recall runs here.
                 result = await recall_pool_v2.answer(
@@ -396,9 +397,16 @@ async def api_memory_recall(request: web.Request) -> web.Response:
                     name,
                     query,
                     filters=filters,
+                    keep=_memory_recall_keep(state, session, query, attempt_pending, name),
                     run_here=functools.partial(
-                        run_in_embed_pool, tier.recall, query, **recall_kwargs, **filter_kwargs
+                        run_in_embed_pool,
+                        tier.recall,
+                        query,
+                        keep=_memory_recall_keep(state, session, query, decision_pending, name),
+                        **recall_kwargs,
+                        **filter_kwargs,
                     ),
+                    on_accept=functools.partial(decision_pending.extend, attempt_pending),
                     **recall_kwargs,
                 )
         recalled_lessons = list(

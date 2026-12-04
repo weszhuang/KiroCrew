@@ -407,23 +407,15 @@ class StorePool:
         job: dict[str, Any],
         serve: dict[str, Callable],
         timeout: float = JOB_TIMEOUT_SECS,
-        *,
-        budget_bound: bool = False,
     ) -> dict[str, Any]:
-        """Run *job* on *child* within *timeout*; raises :class:`ChildUnavailable`
-        when it did not finish (a child past it is stopped).
-
-        *budget_bound* says *timeout* is the caller's remaining time, not the job
-        limit: running past it stops the child but is not a failure of the pool,
-        so it starts no backoff."""
+        """Run *job* on *child* within *timeout*, a limit on the child's health and
+        never the caller's time; raises :class:`ChildUnavailable` when it did not
+        finish (a child past it is stopped)."""
         with self._cond:
             self._next_id += 1
             job_id = self._next_id
         try:
             frame = recall_pool.exchange(child.conn, job, job_id, timeout=timeout, serve=serve)
-        except recall_pool.JobTimedOut:
-            self.release(child, "recycled" if budget_bound else "lost")
-            raise
         except BaseException:
             self.release(child, "lost")
             raise
@@ -655,6 +647,14 @@ def _restate_operating_point(tier: Any, result: dict) -> None:
     )
 
 
+@dataclasses.dataclass
+class Candidate:
+    """A child's answer before the gateway takes it: nothing is recorded yet."""
+
+    result: dict
+    frame: dict[str, Any]
+
+
 def in_child(
     tier: Any,
     store_name: str | None,
@@ -665,33 +665,38 @@ def in_child(
     keep: Callable[[list[dict]], list[dict] | None] | None,
     conversation_id: str,
     filters: Any = None,
-) -> dict | None:
+) -> Candidate | None:
     """``tier.recall(...)`` answered by a warm child of the store's pool, or ``None``
     when the caller must run the recall in the gateway.
 
     ``None`` covers every case the pool does not answer: not eligible, no warm child
-    within :data:`WAIT_FOR_CHILD_SECS`, a child lost or reporting an error (the
-    gateway's run is the one retry), and an embedding model that moved. Blocks; the
-    caller's context variables (deadline, collectors) must be this thread's.
+    in time, too little time left to start a job, a child lost or reporting an error
+    (the gateway's run is the one retry), and an embedding model that moved. Records
+    nothing: :func:`accept` does, for the answer the caller takes.
+
+    The time it may spend is the deadline of the ``embedding_work`` in this thread's
+    context, which :func:`answer` sets to the attempt's (it computes no deadline of
+    its own). A job, once sent, runs to its end however late: the caller stops
+    waiting at that deadline, and this thread still reads the child's last frame,
+    so no healthy child is stopped for the caller's lack of time.
     """
-    from kiro_crew import memory_usage
     from kiro_crew.embeddings import embedding_work
 
     pool = pool_for(tier, store_name)
     if pool is None or _space_stale(tier):
         return None
-    work = embedding_work.get()
-    wait = WAIT_FOR_CHILD_SECS
-    if work is not None:
-        # Leave the gateway time to answer itself before the route's deadline.
-        wait = max(0.0, min(wait, work.deadline - time.monotonic() - LOCAL_RESERVE_SECS))
-        if work.expired():
-            return None
-    child = pool.acquire(wait)
+    attempt = embedding_work.get()
+
+    def left() -> float:
+        return WAIT_FOR_CHILD_SECS if attempt is None else attempt.deadline - time.monotonic()
+
+    if left() < MIN_JOB_SECS or (attempt is not None and attempt.expired()):
+        return None
+    child = pool.acquire(max(0.0, min(WAIT_FOR_CHILD_SECS, left() - MIN_JOB_SECS)))
     if child is None:
         return None
-    if work is not None and work.expired():
-        pool.release(child, "ok")  # the caller is gone: run nothing for it
+    if left() < MIN_JOB_SECS or (attempt is not None and attempt.cancelled.is_set()):
+        pool.release(child, "ok")  # too little time to use it: give it back unused
         return None
     job = {
         "kind": "recall_v2",
@@ -712,32 +717,11 @@ def in_child(
     serve: dict[str, Callable] = {"embed": recall_pool._serve_embed(tier)}
     if keep is not None:
         serve["keep"] = _serve_keep(keep)
-    budget = JOB_TIMEOUT_SECS
-    if work is not None:
-        # The whole child attempt, hook round trips included, ends in time for the
-        # gateway to answer before the route's deadline.
-        budget = min(budget, work.deadline - time.monotonic() - LOCAL_RESERVE_SECS)
-        if budget < MIN_JOB_SECS:
-            pool.release(child, "ok")  # too little time to use it: give it back unused
-            return None
-    # One deadline for the whole child attempt: the embed and decision-hook
-    # callbacks the gateway answers read it too, so none of them runs into the
-    # time kept for the gateway's own answer. Restored by value before any fallback.
-    attempt = (
-        None
-        if work is None
-        else dataclasses.replace(work, deadline=work.deadline - LOCAL_RESERVE_SECS)
-    )
-    if attempt is not None:
-        embedding_work.set(attempt)
     try:
-        frame = pool.run(child, job, serve, timeout=budget, budget_bound=budget < JOB_TIMEOUT_SECS)
+        frame = pool.run(child, job, serve)
     except ChildUnavailable as exc:
         logger.warning("A recall child was lost (%s); answering in the gateway", exc)
         return None
-    finally:
-        if attempt is not None:
-            embedding_work.set(work)
     result = frame.get("result")
     if not frame.get("ok") or not isinstance(result, dict):
         logger.warning(
@@ -750,14 +734,21 @@ def in_child(
         # discards such an answer and ranks by keyword, so it answers this one.
         return None
     _restate_operating_point(tier, result)
-    recall_pool._replay_records(frame)
-    uses = frame.get("uses")
+    return Candidate(result, frame)
+
+
+def accept(tier: Any, candidate: Candidate) -> dict:
+    """Take *candidate* as the call's answer: record its receipts and uses here."""
+    from kiro_crew import memory_usage
+
+    recall_pool._replay_records(candidate.frame)
+    uses = candidate.frame.get("uses")
     if isinstance(uses, dict):
         memory_usage.note(
             tier,
             Counter({str(k): int(n) for k, n in uses.items() if isinstance(n, int)}).elements(),
         )
-    return result
+    return candidate.result
 
 
 #: Threads that wait on children. A child's caller only waits on a pipe, so these
@@ -777,30 +768,70 @@ def _waiters() -> EnqueueOnlyThreadPoolExecutor:
         return _executor
 
 
+def _drop_late(future: "asyncio.Future[Candidate | None]") -> None:
+    """Read and drop an answer that came after the caller moved on."""
+    if not future.cancelled():
+        future.exception()
+
+
 async def answer(
     tier: Any,
     store_name: str | None,
     query: str,
     *,
     run_here: Callable[[], Awaitable[dict]],
+    on_accept: Callable[[], None] | None = None,
     **kwargs: Any,
 ) -> dict:
     """The recall answer: from a child when one is warm, else ``await run_here()``.
 
-    *kwargs* are :func:`in_child`'s. The wait for a child runs on this module's
-    own threads with the caller's context, so a burst that children answer never
-    holds the gateway's recall threads.
+    **The time budget.** The route owns one deadline (``embedding_work``). This is the
+    only place it is split: the child attempt gets it minus :data:`LOCAL_RESERVE_SECS`,
+    as a copy of the same work (same cancellation) that everything in the attempt
+    reads (the wait for a child, and the embed and decision-hook callbacks the
+    gateway answers). At the attempt's deadline the caller stops waiting and runs
+    ``run_here`` with the reserve left; the attempt's thread finishes the job and the
+    late answer is dropped. With under :data:`MIN_JOB_SECS` left, the gateway answers.
+
+    *kwargs* are :func:`in_child`'s. *on_accept* runs only when a child's answer is
+    the one returned (the caller moves the attempt's held decision onto its own).
     """
+    from kiro_crew.embeddings import embedding_work
+
     if not ENABLED or recall_pool.in_child():
+        return await run_here()
+    work = embedding_work.get()
+    attempt = (
+        None
+        if work is None
+        else dataclasses.replace(work, deadline=work.deadline - LOCAL_RESERVE_SECS)
+    )
+    if attempt is not None and attempt.deadline - time.monotonic() < MIN_JOB_SECS:
         return await run_here()
     loop = asyncio.get_running_loop()
     context = contextvars.copy_context()
+    if attempt is not None:
+        context.run(embedding_work.set, attempt)
     waiters = _executor if _executor is not None else await asyncio.to_thread(_waiters)
-    result = await loop.run_in_executor(
+    future = loop.run_in_executor(
         waiters,
         functools.partial(context.run, in_child, tier, store_name, query, **kwargs),
     )
-    return result if result is not None else await run_here()
+    if attempt is None:
+        candidate = await future
+    else:
+        done, _ = await asyncio.wait(
+            {future}, timeout=max(0.0, attempt.deadline - time.monotonic())
+        )
+        if not done:
+            future.add_done_callback(_drop_late)
+            return await run_here()
+        candidate = future.result()
+    if candidate is None:
+        return await run_here()
+    if on_accept is not None:
+        on_accept()
+    return accept(tier, candidate)
 
 
 # ── child side ──
