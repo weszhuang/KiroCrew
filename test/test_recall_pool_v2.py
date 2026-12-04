@@ -727,9 +727,11 @@ class TestRouteDeadline:
         previous = embedding_work.get()
         # The route's deadline, set the way the handler sets it.
         due = time.monotonic() + seconds_left
-        embedding_work.set(EmbeddingWork(deadline=due))  # flake-ok: the handler's deadline
+        work = EmbeddingWork(deadline=due)  # flake-ok: the handler's deadline
+        self._last_deadline, self._last_cancelled = work.deadline, work.cancelled
+        embedding_work.set(work)
         try:
-            return rp2.in_child(
+            got = rp2.in_child(
                 tier,
                 "member-stub",
                 "q",
@@ -738,6 +740,8 @@ class TestRouteDeadline:
                 keep=None,
                 conversation_id="",
             )
+            assert embedding_work.get() is work, "the caller's own work is back"
+            return got
         finally:
             embedding_work.set(previous)
 
@@ -785,6 +789,36 @@ class TestRouteDeadline:
             assert pool.counts()["busy"] == 0
         finally:
             pool.close()
+
+    def test_callbacks_during_a_child_job_see_the_shortened_deadline(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        from kiro_crew.embeddings_settings import embedding_work
+
+        pool = _stub_pool(tmp_path, monkeypatch, _ANSWER)
+        tier, _calls = _gateway_tier()
+        child = object()
+        seen: list = []
+
+        def run(got, job, serve, timeout, budget_bound):
+            seen.append(embedding_work.get())
+            raise rp2.ChildUnavailable("stalled")
+
+        monkeypatch.setattr(pool, "acquire", lambda wait: child)
+        monkeypatch.setattr(pool, "run", run)
+        previous = embedding_work.get()
+        try:
+            assert self._in_child_with(tier, 8.0) is None
+            assert embedding_work.get() is previous
+        finally:
+            pool.close()
+        (during,) = seen
+        assert during is not None
+        # The caller's work, LOCAL_RESERVE_SECS sooner, with its cancellation shared.
+        assert during.deadline == pytest.approx(
+            self._last_deadline - rp2.LOCAL_RESERVE_SECS, abs=1e-6
+        )
+        assert during.cancelled is self._last_cancelled
 
     def test_a_child_job_ends_before_the_reserve(self, tmp_path, monkeypatch) -> None:
         pool = _stub_pool(tmp_path, monkeypatch, _ANSWER)

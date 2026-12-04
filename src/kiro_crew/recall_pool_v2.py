@@ -63,6 +63,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextvars
+import dataclasses
 import functools
 import logging
 import os
@@ -719,11 +720,24 @@ def in_child(
         if budget < MIN_JOB_SECS:
             pool.release(child, "ok")  # too little time to use it: give it back unused
             return None
+    # One deadline for the whole child attempt: the embed and decision-hook
+    # callbacks the gateway answers read it too, so none of them runs into the
+    # time kept for the gateway's own answer. Restored by value before any fallback.
+    attempt = (
+        None
+        if work is None
+        else dataclasses.replace(work, deadline=work.deadline - LOCAL_RESERVE_SECS)
+    )
+    if attempt is not None:
+        embedding_work.set(attempt)
     try:
         frame = pool.run(child, job, serve, timeout=budget, budget_bound=budget < JOB_TIMEOUT_SECS)
     except ChildUnavailable as exc:
         logger.warning("A recall child was lost (%s); answering in the gateway", exc)
         return None
+    finally:
+        if attempt is not None:
+            embedding_work.set(work)
     result = frame.get("result")
     if not frame.get("ok") or not isinstance(result, dict):
         logger.warning(
