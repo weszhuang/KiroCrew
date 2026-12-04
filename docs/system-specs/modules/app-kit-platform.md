@@ -15133,10 +15133,14 @@ record that cannot be read or parsed refuses. A message posted before the app mo
 the seam is not recorded, so the app posts a new one for it.
 
 **A thread link reaches only the app's own slot.** `link_thread(slot_key, channel,
-thread_ts)` is `DashboardState.link_slack` for a live slot whose `_app` is `ctx.name`, the
-ownership rule of §41 (a key's prefix proves nothing); any other key, a slot of another
-app and a person's chat included, is `not_own_slot`. The ownership check and the link run
-on the event loop with no await between them. Because the thread is the app's own message,
+thread_ts)` is `DashboardState.alink_slack` for a live slot whose `_app` is `ctx.name`,
+the ownership rule of §41 (a key's prefix proves nothing); any other key, a slot of another
+app and a person's chat included, is `not_own_slot`. The ownership check and the link's
+in-memory handoff run on the event loop with no await between them. `alink_slack` is
+`link_slack`'s handoff in one `SessionMap.deferred_batch` critical section (both persisted
+mutations land in memory together, and no other writer's snapshot holds half of them),
+whose whole-map rewrite then runs in a worker thread through `SessionMap.aflush`, awaited
+before the link reports success, so the seam never writes the session map on the loop. Because the thread is the app's own message,
 a link never hands over another conversation's thread.
 
 **Redacted on the way out.** The text and every string in the blocks go through the
@@ -15146,6 +15150,16 @@ carries blocks, else `post_message`, both on the gateway's `SlackClientOps`, whi
 unfurls. Bounds: text non-empty and at most 40,000 characters, at most 50 blocks of at
 most 64 KiB serialized, a slot key of at most 256 characters, and Slack's own channel and
 timestamp shapes (`invalid_argument`).
+
+**Display blocks only.** The gateway's Slack interaction handlers route a click by its
+`action_id` alone (`slack/interactions.dispatch`: `mc_ch_remove_`, `mc_ch_activation_`,
+`mc_session_end_` and the rest), and check only that the clicker is the owner, not which
+message the button sat on. So a post or an edit whose blocks hold any object with an
+`action_id` or a `block_id`, or any `type` outside `slack_sdk.DISPLAY_TYPES` (display
+blocks `section`, `context`, `divider`, `header`, `image` and `rich_text`, the text
+objects, and the rich-text elements), is `invalid_argument`: a button, a menu, an input
+or an `actions` block on an app's message could otherwise run a gateway control under
+the owner's click.
 
 **Every write is recorded.** One Security Event Log row per post, edit and link, caller
 `app:<name>`, source `app_context`, operation `slack_post`, `slack_update` or

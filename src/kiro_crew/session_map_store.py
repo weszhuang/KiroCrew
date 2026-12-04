@@ -83,6 +83,28 @@ def _guarded(fn: Callable[_P, _R]) -> Callable[_P, _R]:
 
 
 @contextmanager
+def deferred_batch(self: SessionMap) -> Iterator[None]:
+    """:meth:`batched_save`'s one critical section, with its write owed instead of made.
+
+    Every mutation in the block lands in memory under :data:`_MAP_LOCK`, so no other
+    writer's snapshot can hold half of them, and on exit the batch is marked dirty
+    rather than written inline. The caller lands it off the event loop with
+    :meth:`aflush` (which writes in a worker thread); until then the file is one
+    batch behind, never half of one. MUST NOT be held across an ``await``, for the
+    reason :meth:`batched_save` gives.
+    """
+    with _MAP_LOCK:
+        self._batch_depth += 1
+        try:
+            yield
+        finally:
+            self._batch_depth -= 1
+            if self._batch_depth == 0 and self._batch_dirty:
+                self._batch_dirty = False
+                self._dirty = True
+
+
+@contextmanager
 def batched_save(self: SessionMap) -> Iterator[None]:
     """One critical section and one write for every mutation in this block.
 

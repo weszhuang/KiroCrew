@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 from typing import Any
 
@@ -84,7 +85,7 @@ class _State:
     def get_slot(self, key: str) -> Any:
         return self._slot_map.get(key)
 
-    def link_slack(self, slot_name: str, thread_ts: str, channel_id: str) -> None:
+    async def alink_slack(self, slot_name: str, thread_ts: str, channel_id: str) -> None:
         self.links.append((slot_name, thread_ts, channel_id))
 
 
@@ -304,6 +305,84 @@ def test_a_malformed_post_is_refused(granted, rows, call: dict[str, Any]) -> Non
     assert rows[-1]["outcome"] == "denied"
 
 
+@pytest.mark.parametrize(
+    "blocks",
+    [
+        [
+            {
+                "type": "actions",
+                "elements": [
+                    {
+                        "type": "button",
+                        "text": {"type": "plain_text", "text": "Acknowledge"},
+                        "action_id": "mc_ch_remove_x",
+                        "value": CHANNEL,
+                    }
+                ],
+            }
+        ],
+        [
+            {
+                "type": "actions",
+                "elements": [{"type": "button", "text": {"type": "plain_text", "text": "Ack"}}],
+            }
+        ],
+        [
+            {
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": "INV-7"},
+                "accessory": {"type": "static_select", "options": []},
+            }
+        ],
+        [
+            {
+                "type": "section",
+                "block_id": "mc_session_end_1",
+                "text": {"type": "mrkdwn", "text": "x"},
+            }
+        ],
+        [
+            {
+                "type": "input",
+                "element": {"type": "plain_text_input"},
+                "label": {"type": "plain_text", "text": "x"},
+            }
+        ],
+    ],
+)
+def test_a_block_a_click_could_run_is_refused_on_post_and_edit(granted, rows, blocks) -> None:
+    client = _Client()
+    assert _refused(_sdk(_State(client)).post(CHANNEL, "INV-7", blocks=blocks)) == (
+        slack.INVALID_ARGUMENT
+    )
+    app_slack_posts.record(APP, CHANNEL, TS)
+    assert _refused(_sdk(_State(client)).update(CHANNEL, TS, text="INV-7", blocks=blocks)) == (
+        slack.INVALID_ARGUMENT
+    )
+    assert client.calls == []
+    assert [r["outcome"] for r in rows] == ["denied", "denied"]
+
+
+def test_display_blocks_pass(granted, rows) -> None:
+    client = _Client()
+    blocks = [
+        {"type": "header", "text": {"type": "plain_text", "text": "INV-7"}},
+        {
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": "*INV-7* firing"},
+            "accessory": {
+                "type": "image",
+                "image_url": "https://example.test/i.png",
+                "alt_text": "x",
+            },
+        },
+        {"type": "context", "elements": [{"type": "mrkdwn", "text": "cloudwatch"}]},
+        {"type": "divider"},
+    ]
+    assert _run(_sdk(_State(client)).post(CHANNEL, "INV-7", blocks=blocks)) == TS
+    assert client.calls[0][0] == "post_blocks"
+
+
 def test_a_reply_goes_only_under_a_thread_the_app_started(granted, rows) -> None:
     client = _Client(ts="1700000001.000200")
     app_slack_posts.record(APP, CHANNEL, TS)
@@ -409,3 +488,49 @@ def test_a_thread_the_app_did_not_start_is_never_linked(granted, rows) -> None:
         slack.CHANNEL_NOT_CONFIGURED
     )
     assert state.links == []
+
+
+# ── the off-loop link ───────────────────────────────────────────────────────
+
+
+def test_the_dashboard_link_writes_the_session_map_off_the_loop(monkeypatch) -> None:
+    """``alink_slack`` lands both handoff mutations in one batch and writes in a worker."""
+    from kiro_crew.dashboard.state_parts import slot_directory
+    from kiro_crew.session_map import SessionMap
+
+    sessions = SessionMap()
+    writes: list[str] = []
+    real_write = sessions._write_payload
+
+    def _recorded(payload: str, seq: int) -> None:
+        writes.append(threading.current_thread().name)
+        real_write(payload, seq)
+
+    monkeypatch.setattr(sessions, "_write_payload", _recorded)
+    monkeypatch.setattr(sessions, "_write", lambda: pytest.fail("the map was written inline"))
+    monkeypatch.setattr(
+        "kiro_crew.slack.code_channels.binding.check_anchor_handoff", lambda ts, slot: None
+    )
+    old = SimpleNamespace(_slack_linked=True, _slack_thread_ts=TS, _slack_channel=CHANNEL)
+    new = SimpleNamespace(_slack_linked=False, _slack_thread_ts="", _slack_channel="")
+    state = SimpleNamespace(
+        _slots={"a-1": old, "a-2": new},
+        _slack_to_slot={TS: "a-1"},
+        sessions=sessions,
+        pushed=[],
+    )
+    state.push_slots_update = lambda: state.pushed.append(1)
+    state._link_slack_persisted = lambda *a: slot_directory._link_slack_persisted(state, *a)
+    monkeypatch.setattr(
+        "kiro_crew.dashboard.chat_utils.effective_session_key", lambda slot: f"dashboard:{id(slot)}"
+    )
+
+    async def _scenario() -> None:
+        loop_thread = threading.current_thread().name
+        await slot_directory.alink_slack(state, "a-2", TS, CHANNEL)
+        assert writes and all(name != loop_thread for name in writes)
+
+    _run(_scenario())
+    assert state._slack_to_slot[TS] == "a-2"
+    assert new._slack_linked is True and old._slack_linked is False
+    assert state.pushed == [1]

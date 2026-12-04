@@ -564,6 +564,33 @@ def link_slack(self: DashboardState, slot_name: str, thread_ts: str, channel_id:
     self.push_slots_update()
 
 
+async def alink_slack(
+    self: DashboardState, slot_name: str, thread_ts: str, channel_id: str
+) -> None:
+    """:meth:`link_slack` with the session map's write off the event loop.
+
+    The handoff's in-memory changes and both persisted mutations run on the loop before
+    the first await, in one :meth:`SessionMap.deferred_batch` critical section, so a
+    caller that checked the slot just before calling sees no other coroutine in
+    between; the whole-map rewrite then lands in a worker thread through
+    :meth:`SessionMap.aflush`, awaited before this returns. Raises like
+    :meth:`link_slack`, and whatever the write raised.
+    """
+    slot = self._slots.get(slot_name)
+    if not slot:
+        logger.warning("slack link skipped: no live slot %r (chat closed?)", slot_name)
+        return
+    from kiro_crew.slack.code_channels.binding import check_anchor_handoff
+
+    check_anchor_handoff(thread_ts, slot_name)
+    sessions = self.sessions
+    with sessions.deferred_batch() if sessions else contextlib.nullcontext():
+        self._link_slack_persisted(slot, slot_name, thread_ts, channel_id)
+    self.push_slots_update()
+    if sessions:
+        await sessions.aflush()
+
+
 def _link_slack_persisted(
     self: DashboardState, slot: Any, slot_name: str, thread_ts: str, channel_id: str
 ) -> None:

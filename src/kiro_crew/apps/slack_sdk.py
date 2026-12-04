@@ -27,7 +27,11 @@ the capability at install. So this seam (App Kit level 47):
   each of those messages.
 * links a thread only to a live chat slot the app owns (``slot._app`` is the app's name,
   the ownership rule of the app-owned chat slots), through the dashboard's own
-  ``link_slack``.
+  ``alink_slack``, which writes the session map off the event loop.
+* posts display blocks only: a button, a menu, an input or any element with an
+  ``action_id`` or ``block_id`` is refused, because the gateway routes a Slack click to
+  its own handlers by those ids, so a button on an app's message could run a gateway
+  control under the owner's click.
 * redacts everything it posts with the gateway's outbound pass (``ctx.scrub.outbound``),
   the text and every string in the blocks, on top of whatever the app did; a host whose
   redaction cannot compose posts nothing.
@@ -84,6 +88,35 @@ MAX_BLOCKS = 50
 MAX_BLOCKS_BYTES = 64 * 1024
 #: The longest slot key :meth:`AppSlackSDK.link_thread` takes.
 MAX_SLOT_KEY_CHARS = 256
+
+#: The Block Kit types a message may carry: display blocks, text objects, images and
+#: rich text. Anything else (a button, a menu, an input, an ``actions`` block) is
+#: interactive and refused, since the gateway dispatches Slack clicks to its own
+#: handlers by id.
+DISPLAY_TYPES = frozenset(
+    {
+        "section",
+        "context",
+        "divider",
+        "header",
+        "image",
+        "rich_text",
+        "mrkdwn",
+        "plain_text",
+        "rich_text_section",
+        "rich_text_list",
+        "rich_text_preformatted",
+        "rich_text_quote",
+        "text",
+        "link",
+        "emoji",
+        "user",
+        "usergroup",
+        "channel",
+        "broadcast",
+        "date",
+    }
+)
 
 _OP_POST = "slack_post"
 _OP_UPDATE = "slack_update"
@@ -160,6 +193,26 @@ def _text_ok(text: Any) -> bool:
     return isinstance(text, str) and bool(text.strip()) and len(text) <= MAX_TEXT_CHARS
 
 
+def _non_interactive(item: Any) -> bool:
+    """Whether *item* holds no interactive element, at any depth.
+
+    Every object with a ``type`` must be one of :data:`DISPLAY_TYPES`, and no object may
+    carry an ``action_id`` or a ``block_id``: the gateway's Slack interaction handlers
+    route a click on those ids alone, so a button on an app's message could run a
+    gateway control (a channel setting, a session end) under the owner's click.
+    """
+    if isinstance(item, list):
+        return all(_non_interactive(entry) for entry in item)
+    if not isinstance(item, dict):
+        return True
+    if "action_id" in item or "block_id" in item:
+        return False
+    kind = item.get("type")
+    if kind is not None and kind not in DISPLAY_TYPES:
+        return False
+    return all(_non_interactive(entry) for entry in item.values())
+
+
 def _blocks_ok(blocks: Any) -> bool:
     if blocks is None:
         return True
@@ -169,9 +222,9 @@ def _blocks_ok(blocks: Any) -> bool:
         return False
     try:
         size = len(json.dumps(blocks).encode("utf-8"))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return False
-    return size <= MAX_BLOCKS_BYTES
+    return size <= MAX_BLOCKS_BYTES and _non_interactive(blocks)
 
 
 def _scrub(value: Any) -> Any:
@@ -307,8 +360,9 @@ class AppSlackSDK:
 
         *channel* must be a configured channel; *thread_ts*, when given, must be one of
         this app's own messages there, so a reply lands only under a thread the app
-        started. The text and every string in the blocks go through the gateway's outbound
-        redaction first. The message is recorded as the app's own, so :meth:`update` and
+        started. *blocks* hold display types only (:data:`DISPLAY_TYPES`, no ``action_id``
+        or ``block_id``), so the message carries nothing a click runs. The text and every
+        string in the blocks go through the gateway's outbound redaction first. The message is recorded as the app's own, so :meth:`update` and
         :meth:`link_thread` accept it. Raises :class:`AppSlackRefused` before anything is
         sent, :class:`AppSlackUnavailable` with no Slack connection, and what the Slack
         client raised when the API call failed. ``""`` when Slack answered with no
@@ -410,12 +464,13 @@ class AppSlackSDK:
     async def link_thread(self, slot_key: str, channel: str, thread_ts: str) -> None:
         """Route replies in the app's own thread *thread_ts* to its own chat slot *slot_key*.
 
-        ``DashboardState.link_slack``, after the grant, a configured *channel*, a
+        ``DashboardState.alink_slack``, after the grant, a configured *channel*, a
         *thread_ts* the gateway posted for this app there, and a live slot under
-        *slot_key* that this app owns (``slot._app``). The ownership check and the link
-        run on the event loop with no await between them, so the slot cannot change hands
-        in the gap. Raises :class:`AppSlackRefused`, :class:`AppSlackUnavailable` with no
-        dashboard state, and what ``link_slack`` raised.
+        *slot_key* that this app owns (``slot._app``). The ownership check and the link's
+        in-memory handoff run on the event loop with no await between them, so the slot
+        cannot change hands in the gap; the session map's write lands off the loop. Raises
+        :class:`AppSlackRefused`, :class:`AppSlackUnavailable` with no dashboard state,
+        and what the link raised.
         """
         key_ok = isinstance(slot_key, str) and 0 < len(slot_key) <= MAX_SLOT_KEY_CHARS
         resources = (
@@ -427,7 +482,7 @@ class AppSlackSDK:
             await asyncio.to_thread(self._deny, _OP_LINK, INVALID_ARGUMENT, resources)
         await asyncio.to_thread(self._gate, _OP_LINK, channel, resources, (thread_ts,))
         state = self._state()
-        linker = getattr(state, "link_slack", None)
+        linker = getattr(state, "alink_slack", None)
         getter = getattr(state, "get_slot", None)
         if not callable(linker) or not callable(getter):
             await asyncio.to_thread(
@@ -443,7 +498,7 @@ class AppSlackSDK:
         if slot is None or getattr(slot, "_app", "") != self._app_name:
             await asyncio.to_thread(self._deny, _OP_LINK, NOT_OWN_SLOT, resources)
         try:
-            linker(slot_key, thread_ts, channel)
+            await linker(slot_key, thread_ts, channel)
         except Exception as exc:
             await asyncio.to_thread(
                 _audit,
@@ -462,6 +517,7 @@ class AppSlackSDK:
 __all__ = [
     "CHANNEL_NOT_CONFIGURED",
     "CHANNEL_RE",
+    "DISPLAY_TYPES",
     "INVALID_ARGUMENT",
     "MAX_BLOCKS",
     "MAX_BLOCKS_BYTES",

@@ -204,6 +204,15 @@ def batched_save(self: SessionManager) -> AbstractContextManager[None]:
     return self._session_map.batched_save()
 
 
+def deferred_batch(self: SessionManager) -> AbstractContextManager[None]:
+    """:meth:`batched_save`'s one critical section, its write landed later by :meth:`aflush`.
+
+    For a caller on the event loop: see :meth:`SessionMap.deferred_batch`. Must not be
+    held across an ``await``.
+    """
+    return self._session_map.deferred_batch()
+
+
 def set_origin_link(self: SessionManager, key: str, link: ChannelLink) -> None:
     """Record the channel conversation this session was started from.
 

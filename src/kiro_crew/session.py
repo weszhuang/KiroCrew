@@ -766,6 +766,7 @@ class SessionManager:
     set_mirror_opt_out = _links.set_mirror_opt_out
     mirror_opt_out = _links.mirror_opt_out
     batched_save = _links.batched_save
+    deferred_batch = _links.deferred_batch
     set_origin_link = _links.set_origin_link
     get_origin_link = _links.get_origin_link
     find_mirror_sessions = _links.find_mirror_sessions
