@@ -22,7 +22,9 @@ shortcut: a unit with no key (never opened, relayed into or recorded to in this 
 evicted from the bounded map; or a slot or id over :data:`MAX_KEY_CHARS`) is written
 alone. Its own order is still safe (``PROCESS_HOLDS`` fences the unit id), only its
 publish order against a sibling of its slot is not. Upgrade by reading the header off
-the lock if such a unit ever records work beside a sibling.
+the lock if such a unit ever records work beside a sibling. A job that needs the slot's
+lane asks :func:`held_on_slot_lane` from inside itself, and moves onto that lane when its
+unit was claimed alone (``emit_session._write_carries``).
 """
 
 from __future__ import annotations
@@ -73,7 +75,24 @@ def hold_key(unit: str) -> str:
     prefix keeps a slot key from ever equalling a unit id.
     """
     slot = _UNIT_SLOTS.get(unit)
-    return f"slot:{slot}" if slot else ""
+    return _slot_key(slot) if slot else ""
+
+
+def _slot_key(slot: str) -> str:
+    """The hold key of *slot*'s lane."""
+    return f"slot:{slot}"
+
+
+def held_on_slot_lane(unit: str, slot: str) -> bool:
+    """Whether *unit* is held right now under *slot*'s key.
+
+    Asked from a writer job running in *unit*'s bucket: True means its lane claimed the
+    bucket on *slot*'s lane, so no other unit of the slot is written until the job ends.
+    False when the bucket was claimed alone (the unit's key was forgotten, evicted or never
+    noted when the writer took it) or under another slot's key. The hold, not the map, is
+    asked: the map can change between the claim and the job.
+    """
+    return bool(slot) and PROCESS_HOLDS.holds(unit, _slot_key(slot))
 
 
 def forget(unit: str) -> None:
@@ -130,6 +149,11 @@ class Holds:
                 return False
             self._units[unit] = names
             return True
+
+    def holds(self, unit: str, name: str) -> bool:
+        """Whether *unit* is held right now and was claimed under *name*."""
+        with self._lock:
+            return name in self._units.get(unit, frozenset())
 
     def release(self, unit: str) -> None:
         """Give back *unit*'s hold."""
