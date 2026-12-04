@@ -682,15 +682,16 @@ def in_child(
     """
     from kiro_crew.embeddings import embedding_work
 
-    pool = pool_for(tier, store_name)
-    if pool is None or _space_stale(tier):
-        return None
     attempt = embedding_work.get()
 
     def left() -> float:
         return WAIT_FOR_CHILD_SECS if attempt is None else attempt.deadline - time.monotonic()
 
+    # First, so an attempt that started late takes no lock for a caller already gone.
     if left() < MIN_JOB_SECS or (attempt is not None and attempt.expired()):
+        return None
+    pool = pool_for(tier, store_name)
+    if pool is None or _space_stale(tier):
         return None
     child = pool.acquire(max(0.0, min(WAIT_FOR_CHILD_SECS, left() - MIN_JOB_SECS)))
     if child is None:
@@ -808,25 +809,28 @@ async def answer(
     )
     if attempt is not None and attempt.deadline - time.monotonic() < MIN_JOB_SECS:
         return await run_here()
-    loop = asyncio.get_running_loop()
     context = contextvars.copy_context()
     if attempt is not None:
         context.run(embedding_work.set, attempt)
-    waiters = _executor if _executor is not None else await asyncio.to_thread(_waiters)
-    future = loop.run_in_executor(
-        waiters,
-        functools.partial(context.run, in_child, tier, store_name, query, **kwargs),
-    )
-    if attempt is None:
-        candidate = await future
-    else:
-        done, _ = await asyncio.wait(
-            {future}, timeout=max(0.0, attempt.deadline - time.monotonic())
+
+    async def attempt_in_child() -> Candidate | None:
+        # Setting up the waiter threads is part of the attempt, so its time counts.
+        waiters = _executor if _executor is not None else await asyncio.to_thread(_waiters)
+        return await asyncio.get_running_loop().run_in_executor(
+            waiters,
+            functools.partial(context.run, in_child, tier, store_name, query, **kwargs),
         )
+
+    task = asyncio.ensure_future(attempt_in_child())
+    # Registered first: whoever stops waiting, a late outcome is read and dropped.
+    task.add_done_callback(_drop_late)
+    if attempt is None:
+        candidate = await task
+    else:
+        done, _ = await asyncio.wait({task}, timeout=max(0.0, attempt.deadline - time.monotonic()))
         if not done:
-            future.add_done_callback(_drop_late)
             return await run_here()
-        candidate = future.result()
+        candidate = task.result()
     if candidate is None:
         return await run_here()
     if on_accept is not None:

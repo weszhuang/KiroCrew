@@ -837,6 +837,33 @@ class TestRouteDeadline:
         finally:
             pool.close()
 
+    def test_setting_up_the_waiters_counts_against_the_attempt(self, tmp_path, monkeypatch) -> None:
+        pool = _stub_pool(tmp_path, monkeypatch, _ANSWER)
+        tier, _calls = _gateway_tier()
+        order: list[str] = []
+        release = threading.Event()
+
+        def slow_waiters():
+            released = release.wait(60)
+            order.append("waiters" if released else "waiters-never-released")
+            raise RuntimeError("never used")
+
+        monkeypatch.setattr(rp2, "_executor", None)
+        monkeypatch.setattr(rp2, "_waiters", slow_waiters)
+
+        async def here() -> dict:
+            order.append("gateway")
+            release.set()
+            return {"from": "gateway"}
+
+        try:
+            work = self._with_work(rp2.LOCAL_RESERVE_SECS + 1.5)
+            assert self._answer_under(tier, work, here) == {"from": "gateway"}
+            assert order[0] == "gateway", "the gateway answers while the setup still waits"
+        finally:
+            release.set()
+            pool.close()
+
     def test_a_late_child_is_drained_not_killed(self, tmp_path, monkeypatch) -> None:
         gate = tmp_path / "gate"
         body = f"""
