@@ -42,6 +42,12 @@ describe('AcpAdapter.resolveModel — delegates to the backend resolver', () => 
     expect(agentResolvedModel).toHaveBeenCalledWith('oncall', 'demo-app')
   })
 
+  it('passes the stamped namespace through, so a template chat named like a Bot asks for the template', async () => {
+    agentResolvedModel.mockResolvedValue({ model: 'claude-sonnet-5' })
+    expect(await new AcpAdapter().resolveModel('oncall', undefined, 'template')).toBe('claude-sonnet-5')
+    expect(agentResolvedModel).toHaveBeenCalledWith('oncall', undefined, 'template')
+  })
+
   it('does NOT re-derive the precedence client-side', async () => {
     agentResolvedModel.mockResolvedValue({ model: 'claude-opus-5' })
     await new AcpAdapter().resolveModel('oncall')
