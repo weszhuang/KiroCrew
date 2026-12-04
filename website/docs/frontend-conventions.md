@@ -891,10 +891,9 @@ Three habits belong to the same concern:
   only reads members out of it, as the sidebar does for `slotStatusDetail`.
 - **Don't re-rank a list on mid-turn activity.** An ordering key should move on
   settled events only, or rows swap under the pointer while several sessions work.
-- **Compare only what a memoized row reads.** A row behind `memo` re-renders
-  whenever any prop changes, so a host value the row ignores (a tool row's
-  `running`, which flips at every tool call of a running turn) is left out of its
-  compare or not passed at all.
+- **Pass a memoized row only what it reads.** A row behind `memo` re-renders
+  whenever any prop changes, so a host value the row ignores is not passed at
+  all.
 
 ## Animations
 
