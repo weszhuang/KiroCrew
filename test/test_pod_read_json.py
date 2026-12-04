@@ -140,12 +140,20 @@ class TestPin:
         assert _status(plane, capsys)["pin"] == read_json.PIN_UNREADABLE
         assert [a[1] for a in audits] == ["denied"]
 
-    def test_an_env_file_that_does_not_decode_is_unreadable(
-        self, plane: PodConfig, capsys, audits
-    ) -> None:
+    def test_an_env_file_that_does_not_decode_is_unreadable(self, plane: PodConfig, capsys) -> None:
+        """The pin read names no checkout; the verb itself already refuses such a file.
+
+        ``pod status`` reads the pod's limits from the same file before the pin, and that
+        read raises for a wide encoding, so no document is printed at all.
+        """
         plane.env_file("demo").write_bytes("CHECKOUT=/x\n".encode("utf-16"))
-        assert _status(plane, capsys)["pin"] == read_json.PIN_UNREADABLE
-        assert [a[1] for a in audits] == ["denied"]
+        assert read_json.pin(plane, "demo") == {
+            "pin": read_json.PIN_UNREADABLE,
+            "checkout": None,
+        }
+        with pytest.raises(rt.PodError, match="UTF-16"):
+            pod_cli._status(plane, argparse.Namespace(name="demo", json=True))
+        assert capsys.readouterr().out == ""
 
     def test_an_env_file_over_the_cap_is_unreadable(self, plane: PodConfig, capsys, audits) -> None:
         plane.env_file("demo").write_bytes(b"#" * (read_json._PIN_MAX_BYTES + 1))
