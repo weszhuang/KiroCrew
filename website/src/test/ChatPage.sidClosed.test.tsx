@@ -64,8 +64,13 @@ Object.defineProperty(window, 'matchMedia', {
     addEventListener: vi.fn(), removeEventListener: vi.fn(), dispatchEvent: vi.fn(),
   })),
 })
+vi.mock('../lib/pendingMessageJump', async importOriginal => {
+  const real = await importOriginal<typeof import('../lib/pendingMessageJump')>()
+  return { ...real, requestMessageJump: vi.fn(real.requestMessageJump) }
+})
 import ChatPage from '../pages/ChatPage'
 import { api } from '../api/client'
+import { requestMessageJump } from '../lib/pendingMessageJump'
 import { i18nT } from '../i18n/t'
 
 const OPEN = 'chat-1-100'
@@ -138,6 +143,30 @@ describe('a full-key ?sid= link to a session that is not open', () => {
     expect(api.resumeChatSlot).toHaveBeenCalledWith(`dashboard_${CLOSED}`, 'Old work')
     expect(store.getState().chat.activeSlot).toBe(CLOSED)
     expect(screen.queryByTestId('sid-error')).toBeNull()
+  })
+
+  it('Resume then asks for the jump to the message the link pointed at', async () => {
+    vi.mocked(api.sessionMeta).mockResolvedValueOnce({ key: `dashboard_${CLOSED}`, title: 'Old work' })
+    vi.mocked(api.resumeChatSlot).mockResolvedValueOnce({ ok: true, key: CLOSED, mode: '', messages: [] } as never)
+    await openPastDeadline(`/chat?sid=${CLOSED}&msg=2026-11-01T10:00:05Z&mid=m-5`)
+    expect(requestMessageJump).not.toHaveBeenCalled()
+
+    await act(async () => { fireEvent.click(resumeButton()!) })
+    await advance(50)
+
+    expect(requestMessageJump).toHaveBeenCalledTimes(1)
+    expect(requestMessageJump).toHaveBeenCalledWith({ slotKey: CLOSED, ts: '2026-11-01T10:00:05Z', mid: 'm-5' })
+  })
+
+  it('Resume asks for no jump when the link named no message', async () => {
+    vi.mocked(api.sessionMeta).mockResolvedValueOnce({ key: `dashboard_${CLOSED}`, title: 'Old work' })
+    vi.mocked(api.resumeChatSlot).mockResolvedValueOnce({ ok: true, key: CLOSED, mode: '', messages: [] } as never)
+    await openPastDeadline(`/chat?sid=${CLOSED}`)
+
+    await act(async () => { fireEvent.click(resumeButton()!) })
+    await advance(50)
+
+    expect(requestMessageJump).not.toHaveBeenCalled()
   })
 
   it('keeps "not found" and offers nothing when the key has no transcript', async () => {
