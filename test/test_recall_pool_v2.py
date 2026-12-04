@@ -610,6 +610,26 @@ class TestElastic:
         finally:
             pool.close()
 
+    def test_a_pool_rebuilt_after_closing_keeps_backing_off(self, tmp_path, monkeypatch) -> None:
+        clock = [1000.0]
+        monkeypatch.setattr(rp2, "_now", lambda: clock[0])
+        first = _stub_pool(tmp_path, monkeypatch, "sys.exit(3)")
+        try:
+            first.grow(1)
+            assert _until(lambda: first._failures == 1 and first.counts()["starting"] == 0)
+            clock[0] += 2  # past the 1 s backoff: the empty pool closes
+            assert first.reap() is False
+        finally:
+            first.close()
+        second = _stub_pool(tmp_path, monkeypatch, "sys.exit(3)")
+        try:
+            assert second._failures == 1, "the store's backoff outlives its pool"
+            second.grow(1)
+            assert _until(lambda: second._failures == 2 and second.counts()["starting"] == 0)
+            assert second._down_until == clock[0] + 2.0
+        finally:
+            second.close()
+
 
 class TestFollowerIndex:
     def test_a_follower_never_writes_the_change_log(self, alice) -> None:

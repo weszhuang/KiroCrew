@@ -194,8 +194,8 @@ class StorePool:
         self._busy: set[_Child] = set()
         self._starting = 0
         self._waiting = 0
-        self._failures = 0
-        self._down_until = 0.0
+        # A pool closed while it backs off is rebuilt with the same backoff.
+        self._failures, self._down_until = _backoffs.get((self.db_path, store_name), (0, 0.0))
         self._next_id = 0
         self._closed = False
         self._recalls: deque[float] = deque(maxlen=256)
@@ -325,6 +325,7 @@ class StorePool:
             recall_pool._BACKOFF_BASE_SECS * 2 ** min(self._failures - 1, 16),
         )
         self._down_until = _now() + delay
+        _backoffs[(self.db_path, self.store_name)] = (self._failures, self._down_until)
         logger.warning(
             "Recall child for store %s failed (%s); recalls run in the gateway, and no "
             "child is started for %.0f s",
@@ -389,6 +390,7 @@ class StorePool:
                 self._idle.append(child)
                 self._failures = 0
                 self._down_until = 0.0
+                _backoffs.pop((self.db_path, self.store_name), None)
                 self._cond.notify()
                 return
         child.close()
@@ -485,6 +487,9 @@ class StorePool:
 
 
 _pools: dict[tuple[str, str], StorePool] = {}
+#: ``(failures, down_until)`` per store, kept when its pool closes empty so the
+#: next pool for the store keeps backing off instead of starting over at 1 s.
+_backoffs: dict[tuple[str, str], tuple[int, float]] = {}
 _pools_lock = threading.Lock()
 _atexit_registered = False
 

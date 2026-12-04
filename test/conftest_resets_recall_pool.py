@@ -29,6 +29,7 @@ def _drop_buffered_recall_uses():
     def fresh_pool_v2() -> None:
         recall_pool_v2.ENABLED = False
         recall_pool_v2._bound.clear()
+        recall_pool_v2._backoffs.clear()
         recall_pool_v2._budget = recall_pool_v2._Budget()
 
     fresh_pool_v2()
