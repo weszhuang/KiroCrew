@@ -856,9 +856,9 @@ class DashboardConfig:
     show_bot_sessions_in_list: bool = field(
         default=False,
         metadata=_meta(
-            "Show all bots in my Sessions",
-            "List the sessions your bots open in your Sessions list, each in its "
-            "bot's folder. While on, no bot's own switch applies.",
+            "Show every bot's sessions on the left",
+            "Sessions your bots open for their work also show under Sessions on "
+            "the left, each in its bot's folder. While on, no bot's own switch applies.",
         ),
     )
     auto_open_conductor_board: bool = field(
