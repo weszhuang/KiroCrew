@@ -70,13 +70,13 @@ import threading
 import time
 import weakref
 from collections import Counter, deque
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from kiro_crew import recall_pool
 from kiro_crew.consolidation_write_child import ChildUnavailable, _Conn
+from kiro_crew.enqueue_only_pool import EnqueueOnlyThreadPoolExecutor
 
 logger = logging.getLogger("kiro_crew.vector_memory")
 
@@ -104,6 +104,8 @@ WAIT_FOR_CHILD_SECS = 10.0
 #: Time a caller keeps before its route's deadline for the gateway's own recall:
 #: the wait for a child ends this long before the deadline.
 LOCAL_RESERVE_SECS = 3.0
+#: Least time a child job is started with; with less left the gateway answers.
+MIN_JOB_SECS = 1.0
 #: Longest a new child may take to open its store and build its index.
 WARM_TIMEOUT_SECS = 300.0
 #: Longest one recall may take in a child, the decision hook's round trip included.
@@ -391,14 +393,23 @@ class StorePool:
         job: dict[str, Any],
         serve: dict[str, Callable],
         timeout: float = JOB_TIMEOUT_SECS,
+        *,
+        budget_bound: bool = False,
     ) -> dict[str, Any]:
         """Run *job* on *child* within *timeout*; raises :class:`ChildUnavailable`
-        when it did not finish (a child past it is stopped)."""
+        when it did not finish (a child past it is stopped).
+
+        *budget_bound* says *timeout* is the caller's remaining time, not the job
+        limit: running past it stops the child but is not a failure of the pool,
+        so it starts no backoff."""
         with self._cond:
             self._next_id += 1
             job_id = self._next_id
         try:
             frame = recall_pool.exchange(child.conn, job, job_id, timeout=timeout, serve=serve)
+        except recall_pool.JobTimedOut:
+            self.release(child, "recycled" if budget_bound else "lost")
+            raise
         except BaseException:
             self.release(child, "lost")
             raise
@@ -643,7 +654,6 @@ def in_child(
     caller's context variables (deadline, collectors) must be this thread's.
     """
     from kiro_crew import memory_usage
-
     from kiro_crew.embeddings import embedding_work
 
     pool = pool_for(tier, store_name)
@@ -685,9 +695,12 @@ def in_child(
     if work is not None:
         # The whole child attempt, hook round trips included, ends in time for the
         # gateway to answer before the route's deadline.
-        budget = max(0.1, min(budget, work.deadline - time.monotonic() - LOCAL_RESERVE_SECS))
+        budget = min(budget, work.deadline - time.monotonic() - LOCAL_RESERVE_SECS)
+        if budget < MIN_JOB_SECS:
+            pool.release(child, "ok")  # too little time to use it: give it back unused
+            return None
     try:
-        frame = pool.run(child, job, serve, timeout=budget)
+        frame = pool.run(child, job, serve, timeout=budget, budget_bound=budget < JOB_TIMEOUT_SECS)
     except ChildUnavailable as exc:
         logger.warning("A recall child was lost (%s); answering in the gateway", exc)
         return None
@@ -716,15 +729,17 @@ def in_child(
 #: Threads that wait on children. A child's caller only waits on a pipe, so these
 #: are not the gateway's eight recall threads: those stay for recalls run here.
 _WAITERS = 32
-_executor: ThreadPoolExecutor | None = None
+_executor: EnqueueOnlyThreadPoolExecutor | None = None
 _executor_lock = threading.Lock()
 
 
-def _waiters() -> ThreadPoolExecutor:
+def _waiters() -> EnqueueOnlyThreadPoolExecutor:
+    """The waiter threads. Enqueue-only, so a submit never starts a thread on the
+    event loop; built on a worker thread the first time (it starts one there)."""
     global _executor
     with _executor_lock:
         if _executor is None:
-            _executor = ThreadPoolExecutor(_WAITERS, thread_name_prefix="kc-recall2")
+            _executor = EnqueueOnlyThreadPoolExecutor(_WAITERS, thread_name_prefix="kc-recall2")
         return _executor
 
 
@@ -746,8 +761,9 @@ async def answer(
         return await run_here()
     loop = asyncio.get_running_loop()
     context = contextvars.copy_context()
+    waiters = _executor if _executor is not None else await asyncio.to_thread(_waiters)
     result = await loop.run_in_executor(
-        _waiters(),
+        waiters,
         functools.partial(context.run, in_child, tier, store_name, query, **kwargs),
     )
     return result if result is not None else await run_here()

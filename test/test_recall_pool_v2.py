@@ -21,6 +21,7 @@ from member_memory_helpers import forget_declared_stores, write_member_home
 
 import kiro_crew.recall_pool_v2 as rp2
 from kiro_crew import memory_usage
+from kiro_crew.enqueue_only_pool import EnqueueOnlyThreadPoolExecutor
 from kiro_crew.memory_index import changelog
 from kiro_crew.memory_recall_filters import parse_filters
 from kiro_crew.vector_memory import open_member_database
@@ -680,6 +681,8 @@ def test_answer_uses_the_child_and_never_the_gateway_threads(tmp_path, monkeypat
 
     try:
         assert asyncio.run(both()) == [{"from": "gateway"}, {"from": "child"}]
+        # Submitting never starts a thread on the event loop.
+        assert isinstance(rp2._executor, EnqueueOnlyThreadPoolExecutor)
     finally:
         pool.close()
 
@@ -721,14 +724,48 @@ class TestRouteDeadline:
         finally:
             pool.close()
 
+    def test_too_little_time_gives_the_child_back_unused(self, tmp_path, monkeypatch) -> None:
+        pool = _stub_pool(tmp_path, monkeypatch, _ANSWER)
+        tier, calls = _gateway_tier()
+        try:
+            pool.grow(1)
+            assert _until(lambda: pool.counts()["idle"] == 1)
+            # 3.5 s left: the job would get 0.5 s, under MIN_JOB_SECS.
+            assert self._in_child_with(tier, 3.5) is None
+            assert pool.counts()["idle"] == 1 and pool._failures == 0
+            assert calls == []
+        finally:
+            pool.close()
+
+    def test_a_job_cut_by_the_callers_deadline_starts_no_backoff(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        body = """
+        if job.get("kind") == "warm_v2":
+            send({"op": "result", "id": job["id"], "ok": True})
+        else:
+            time.sleep(60)
+        """
+        pool = _stub_pool(tmp_path, monkeypatch, body)
+        tier, _calls = _gateway_tier()
+        try:
+            pool.grow(1)
+            assert _until(lambda: pool.counts()["idle"] == 1)
+            # 4.2 s left: the job gets 1.2 s, runs past it, and the child is stopped.
+            assert self._in_child_with(tier, 4.2) is None
+            assert pool._failures == 0 and pool._down_until == 0.0
+            assert pool.counts()["busy"] == 0
+        finally:
+            pool.close()
+
     def test_a_child_job_ends_before_the_reserve(self, tmp_path, monkeypatch) -> None:
         pool = _stub_pool(tmp_path, monkeypatch, _ANSWER)
         tier, _calls = _gateway_tier()
         child = object()
         budgets: list[float] = []
 
-        def run(got, job, serve, timeout):
-            assert got is child
+        def run(got, job, serve, timeout, budget_bound):
+            assert got is child and budget_bound
             budgets.append(timeout)
             raise rp2.ChildUnavailable("stalled")
 
