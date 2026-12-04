@@ -388,13 +388,13 @@ export default function CanvasEditor({ canvas: stored, onChange: save, readOnly 
   const createRef = useRef(create)
   createRef.current = create
 
-  /** The box a drag from `a` to `b` draws, on the grid unless `free`; stickies stay square. */
-  const dragBox = (kind: ShapeKind, a0: Pt, b0: Pt, free = false) => {
+  /** The box a drag from `a` to `b` draws, on the grid unless `free`; stickies stay square, and so does any shape while `square` (Shift) is held. */
+  const dragBox = (kind: ShapeKind, a0: Pt, b0: Pt, free = false, square = false) => {
     const a = { x: snap(a0.x, !free), y: snap(a0.y, !free) }
     const b = { x: snap(b0.x, !free), y: snap(b0.y, !free) }
     let w = Math.max(GRID, Math.abs(b.x - a.x))
     let h = Math.max(GRID, Math.abs(b.y - a.y))
-    if (kind === 'sticky') { w = h = Math.max(w, h) }
+    if (kind === 'sticky' || (square && kind !== 'text')) { w = h = Math.max(w, h) }
     const x = b.x < a.x ? a.x - w : a.x
     const y = b.y < a.y ? a.y - h : a.y
     return { x, y, w, h }
@@ -754,6 +754,12 @@ export default function CanvasEditor({ canvas: stored, onChange: save, readOnly 
         let h = movesY ? Math.max(min, top ? box0.y + box0.h - cy : cy - box0.y) : box0.h
         // Stickies stay square, like paper notes: an edge drag grows both ways.
         if (box0.kind === 'sticky') { w = h = movesX && movesY ? Math.max(w, h) : movesX ? w : h }
+        // Shift on a corner keeps the box's own proportions, scaling from the opposite corner.
+        if (e.shiftKey && movesX && movesY && box0.kind !== 'sticky') {
+          const k = Math.max(w / box0.w, h / box0.h)
+          w = box0.w * k
+          h = box0.h * k
+        }
         const x = left ? box0.x + box0.w - w : box0.x
         const y = top ? box0.y + box0.h - h : box0.y
         onChange({ ...b, shapes: b.shapes.map(s => (s.id === drag.id ? { ...s, x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h) } : s)) })
@@ -796,7 +802,7 @@ export default function CanvasEditor({ canvas: stored, onChange: save, readOnly 
       } else if (drag.kind === 'create') {
         // Below a few screen pixels it is still a click, not a drag.
         if (!drag.id && Math.hypot(world.x - drag.start.x, world.y - drag.start.y) * viewRef.current.zoom < 4) return
-        const box = dragBox(drag.shape, drag.start, world, e.ctrlKey)
+        const box = dragBox(drag.shape, drag.start, world, e.ctrlKey, e.shiftKey)
         if (!drag.id) {
           drag.id = newId()
           const shape: Shape = { id: drag.id, ...newShape(b, drag.shape, box) }
