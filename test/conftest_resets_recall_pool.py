@@ -20,8 +20,16 @@ def _drop_buffered_recall_uses():
     Left in place, the buffer keeps one test's closed store alive and the timer would
     write into a later test's files. Dropped, not flushed: a test that wants the write
     calls ``flush_touches`` itself.
+
+    The V2 recall pool is turned off for the test, so a recall never starts real
+    children; a test of the pool turns it on itself. Whatever it started is stopped.
     """
+    from kiro_crew import recall_pool_v2
+
+    recall_pool_v2.ENABLED = False
     yield
+    recall_pool_v2.shutdown()
+    recall_pool_v2.ENABLED = False
     recall_pool = sys.modules.get("kiro_crew.recall_pool")
     if recall_pool is None:
         return

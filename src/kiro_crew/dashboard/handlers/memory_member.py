@@ -369,26 +369,29 @@ async def api_memory_recall(request: web.Request) -> web.Response:
         # open, so a recall with neither pays nothing for it.
         from kiro_crew import injection_receipts, memory_graph_activity
         from kiro_crew import memory_shadow_trace as trace
-        from kiro_crew import memory_usage
+        from kiro_crew import memory_usage, recall_pool_v2
 
         tracing = bool(session) and tier is not None and trace.observing()
         watched = tier is not None and memory_graph_activity.owner_watching(state)
-        filter_kwargs: dict[str, Any] = {} if filters is None else {"filters": filters}
         with (
             (
                 injection_receipts.collect() if tracing or watched else contextlib.nullcontext({})
             ) as sink,
             memory_usage.collect() as uses,
         ):
+            # A V2 member store's recall runs in a recall-pool child when one is warm,
+            # and here otherwise (`recall_pool_v2`); every other store runs here.
             result = (
                 await run_in_embed_pool(
-                    tier.recall,
+                    recall_pool_v2.recall,
+                    tier,
+                    name,
                     query,
                     cap=3000,
                     project_dir=str(project) if project else None,
                     keep=_memory_recall_keep(state, session, query, decision_pending, name),
                     conversation_id=session,
-                    **filter_kwargs,
+                    filters=filters,
                 )
                 if tier is not None
                 else {}
