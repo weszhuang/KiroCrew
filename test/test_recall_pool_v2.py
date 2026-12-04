@@ -196,6 +196,29 @@ class TestEndToEnd:
         assert list(got) == [id(alice)]
         assert got[id(alice)][1] == expected[id(alice)][1]
 
+    def test_the_lessons_a_child_recalled_reach_the_gateway_receipts(
+        self, alice, on, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from kiro_crew import injection_receipts
+
+        with injection_receipts.collect() as expected:
+            _in_gateway(alice)
+        _warm_pool(alice, "member-alice")
+        _forbid_gateway(alice, monkeypatch)
+        with injection_receipts.collect() as got:
+            rp2.in_child(
+                alice,
+                "member-alice",
+                QUERY,
+                cap=3000,
+                project_dir=None,
+                keep=None,
+                conversation_id="conv-1",
+            )
+        lessons = injection_receipts.RECALLED_LESSONS
+        assert expected.get(lessons), "the fixture must recall a lesson"
+        assert got.get(lessons) == expected.get(lessons)
+
     def test_a_write_before_the_call_is_in_the_child_answer(
         self, alice, on, monkeypatch: pytest.MonkeyPatch
     ) -> None:

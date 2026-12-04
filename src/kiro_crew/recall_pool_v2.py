@@ -149,17 +149,19 @@ class _Child:
     def __init__(self, conn: _Conn) -> None:
         self.conn = conn
         self.last_job_end = _now()
-        self._closed = False
+        self._closed = threading.Event()
+        self._close_lock = threading.Lock()
 
     @property
     def alive(self) -> bool:
         return self.conn.proc.poll() is None
 
     def close(self) -> None:
-        """Stop the process and hand its slot back, once."""
-        if self._closed:
-            return
-        self._closed = True
+        """Stop the process and hand its slot back, once, whichever thread asks."""
+        with self._close_lock:
+            if self._closed.is_set():
+                return
+            self._closed.set()
         self.conn.close()
         _budget.give()
 
@@ -284,7 +286,7 @@ class StorePool:
             )
             if not frame.get("ok"):
                 raise ChildUnavailable(str(frame.get("message") or "warm-up failed"))
-        except ChildUnavailable as exc:
+        except Exception as exc:  # noqa: BLE001 - any failure hands the slot back
             if conn is not None:
                 conn.close()
             _budget.give()
