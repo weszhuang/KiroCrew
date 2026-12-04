@@ -516,6 +516,7 @@ class TestElastic:
 
     def test_the_machine_cap_serves_the_busier_store_first(self, tmp_path, monkeypatch) -> None:
         monkeypatch.setattr(rp2, "MAX_CHILDREN", 1)
+        monkeypatch.setattr(rp2, "SHED_IDLE_SECS", 0.0)
         quiet = _stub_pool(tmp_path / "a", monkeypatch, _ANSWER, name="member-a")
         busy = _stub_pool(tmp_path / "b", monkeypatch, _ANSWER, name="member-b")
         # Registered as pool_for would; close() takes each out again.
@@ -536,6 +537,30 @@ class TestElastic:
         finally:
             quiet.close()
             busy.close()
+
+    @pytest.mark.parametrize("why", ["about-as-busy", "just-used"])
+    def test_a_warm_child_is_kept_from_a_store_that_is_not_much_busier(
+        self, tmp_path, monkeypatch, why
+    ) -> None:
+        monkeypatch.setattr(rp2, "MAX_CHILDREN", 1)
+        if why == "about-as-busy":
+            monkeypatch.setattr(rp2, "SHED_IDLE_SECS", 0.0)
+        holder = _stub_pool(tmp_path / "a", monkeypatch, _ANSWER, name="member-a")
+        other = _stub_pool(tmp_path / "b", monkeypatch, _ANSWER, name="member-b")
+        rp2._pools[(holder.db_path, holder.store_name)] = holder
+        rp2._pools[(other.db_path, other.store_name)] = other
+        try:
+            holder.grow(1)
+            assert _until(lambda: holder.counts()["idle"] == 1)
+            for _ in range(2 if why == "about-as-busy" else 0):
+                holder._recalls.append(rp2._now())
+            for _ in range(3):
+                other._recalls.append(rp2._now())
+            other.grow(1)
+            assert len(holder.pids()) == 1 and other.counts()["starting"] == 0
+        finally:
+            holder.close()
+            other.close()
 
     def test_no_child_starts_while_spawning_backs_off(self, tmp_path, monkeypatch) -> None:
         clock = [1000.0]

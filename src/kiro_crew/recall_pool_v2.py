@@ -29,9 +29,9 @@ ones after :data:`IDLE_STOP_SECS`, so a quiet store goes back to no process. A p
 whose store the gateway released is stopped whole.
 
 The whole machine holds at most :data:`MAX_CHILDREN` recall children. When it is
-full, a store that wants one more takes an idle child from a store recalled less
-often in the last :data:`DEMAND_WINDOW_SECS`; with none to take, its calls run in
-the gateway.
+full, a store that wants one more takes a child idle for :data:`SHED_IDLE_SECS`
+from a store recalled less than half as often in the last
+:data:`DEMAND_WINDOW_SECS`; with none to take, its calls run in the gateway.
 
 No call fails because of the pool
 ---------------------------------
@@ -92,6 +92,8 @@ MAX_CHILDREN = max(1, min(recall_pool.MAX_POOL_PROCESSES, (os.cpu_count() or 2) 
 REPEAT_WINDOW_SECS = 30.0
 #: How far back a store's recalls count when stores compete for children.
 DEMAND_WINDOW_SECS = 60.0
+#: A child is given up to a busier store only after this long with no job.
+SHED_IDLE_SECS = 10.0
 #: A child above :data:`START_CHILDREN` with no job for this long is stopped.
 SHRINK_IDLE_SECS = 60.0
 #: The last children of a store with no job for this long are stopped too, so a
@@ -250,7 +252,8 @@ class StorePool:
     def shed_idle(self) -> bool:
         """Stop this store's longest-idle child for a busier store; ``False`` if none."""
         with self._cond:
-            if not self._idle:
+            # Only one idle for a while: a child between two calls of a burst stays.
+            if not self._idle or _now() - self._idle[0].last_job_end < SHED_IDLE_SECS:
                 return False
             child = self._idle.pop(0)
         child.close()
@@ -464,7 +467,9 @@ def _reclaim_for(pool: StorePool, n: int) -> int:
     others.sort(key=lambda p: p.demand())
     got = 0
     for other in others:
-        while got < n and other.demand() < mine and other.shed_idle():
+        # At most half as busy: two stores about as busy keep what they hold, so
+        # neither stops a warm child the other then has to start again.
+        while got < n and other.demand() * 2 < mine and other.shed_idle():
             got += _budget.take(1)
         if got >= n:
             break
