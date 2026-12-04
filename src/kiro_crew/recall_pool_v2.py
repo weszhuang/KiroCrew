@@ -17,12 +17,21 @@ Elastic, per store
 ------------------
 Each store gets its own pool, and each child of it opens exactly that store's file
 (``store_for`` on the job's ``db_path``) and refuses a job naming any other one, so a
-child never answers from another bot's store. The first recall of a store starts
-:data:`FLOOR` children in the background. A caller that finds every warm child busy
-waits for one (at most :data:`WAIT_FOR_CHILD_SECS`) and asks for one more child per
-waiting caller, up to :data:`CEILING`. A child above the floor that has run no job
-for :data:`SHRINK_IDLE_SECS` is stopped. A pool whose store the gateway released is
-stopped whole.
+child never answers from another bot's store.
+
+A pool holds no process until its store is wanted: the second recall of the store
+within :data:`REPEAT_WINDOW_SECS` starts :data:`START_CHILDREN` children in the
+background, so a store recalled now and then costs nothing. A caller that finds
+every warm child busy waits for one (at most :data:`WAIT_FOR_CHILD_SECS`) and asks
+for one more child per waiting caller, up to :data:`CEILING`. A child above
+:data:`START_CHILDREN` idle for :data:`SHRINK_IDLE_SECS` is stopped, and the last
+ones after :data:`IDLE_STOP_SECS`, so a quiet store goes back to no process. A pool
+whose store the gateway released is stopped whole.
+
+The whole machine holds at most :data:`MAX_CHILDREN` recall children. When it is
+full, a store that wants one more takes an idle child from a store recalled less
+often in the last :data:`DEMAND_WINDOW_SECS`; with none to take, its calls run in
+the gateway.
 
 No call fails because of the pool
 ---------------------------------
@@ -53,10 +62,11 @@ from __future__ import annotations
 
 import atexit
 import logging
+import os
 import threading
 import time
 import weakref
-from collections import Counter
+from collections import Counter, deque
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -66,12 +76,23 @@ from kiro_crew.consolidation_write_child import ChildUnavailable, _Conn
 
 logger = logging.getLogger("kiro_crew.vector_memory")
 
-#: Warm children a used store keeps.
-FLOOR = 2
+#: Children a store's pool starts with once it is wanted.
+START_CHILDREN = 2
 #: Most children one store's pool grows to.
 CEILING = recall_pool.MAX_POOL_PROCESSES
-#: A child above the floor with no job for this long is stopped.
+#: Most recall children on the whole machine, across every store: half the cores,
+#: at most 8. Each spawn also needs :data:`CHILD_MAX_RSS_MB` free.
+MAX_CHILDREN = max(1, min(recall_pool.MAX_POOL_PROCESSES, (os.cpu_count() or 2) // 2))
+#: A second recall of one store within this long (or one that has to wait) makes the
+#: store want children. A store recalled less often costs nothing.
+REPEAT_WINDOW_SECS = 30.0
+#: How far back a store's recalls count when stores compete for children.
+DEMAND_WINDOW_SECS = 60.0
+#: A child above :data:`START_CHILDREN` with no job for this long is stopped.
 SHRINK_IDLE_SECS = 60.0
+#: The last children of a store with no job for this long are stopped too, so a
+#: quiet store holds no process.
+IDLE_STOP_SECS = 600.0
 #: Longest a caller waits for a busy child before it runs in the gateway.
 WAIT_FOR_CHILD_SECS = 10.0
 #: Longest a new child may take to open its store and build its index.
@@ -81,7 +102,8 @@ JOB_TIMEOUT_SECS = recall_pool.JOB_TIMEOUT_SECS
 #: Free host memory a new child needs, and the size past which a child exits after
 #: its job. A warm child on a 436 MB store measured about 320 MB.
 CHILD_MAX_RSS_MB = 2048
-#: How often a pool checks for idle children, dead children and a released store.
+#: How often a pool with children checks for idle children, dead children and a
+#: released store.
 _REAP_EVERY_SECS = 5.0
 #: How often an idle child catches its index up with the change log.
 _FOLLOW_EVERY_SECS = 5.0
@@ -93,25 +115,54 @@ ENABLED = True
 _now = time.monotonic
 
 
+class _Budget:
+    """The machine-wide count of recall children, live or starting, across stores."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.used = 0
+
+    def take(self, n: int) -> int:
+        with self.lock:
+            got = max(0, min(n, MAX_CHILDREN - self.used))
+            self.used += got
+            return got
+
+    def give(self, n: int = 1) -> None:
+        with self.lock:
+            self.used = max(0, self.used - n)
+
+
+_budget = _Budget()
+
+
 class _Child:
     def __init__(self, conn: _Conn) -> None:
         self.conn = conn
         self.last_job_end = _now()
+        self._closed = False
 
     @property
     def alive(self) -> bool:
         return self.conn.proc.poll() is None
 
+    def close(self) -> None:
+        """Stop the process and hand its slot back, once."""
+        if self._closed:
+            return
+        self._closed = True
+        self.conn.close()
+        _budget.give()
+
 
 class StorePool:
-    """The children that answer one store's recalls."""
+    """The children that answer one store's recalls: none until the store is wanted."""
 
     def __init__(
         self,
         tier: Any,
         store_name: str,
         *,
-        floor: int = FLOOR,
         ceiling: int = CEILING,
         argv: list[str] | None = None,
         env: dict[str, str] | None = None,
@@ -120,8 +171,7 @@ class StorePool:
         self.db_path = str(tier._db_path)
         self.store_name = store_name
         self.embedding_dim = getattr(tier, "_embedding_dim", None)
-        self.floor = max(1, floor)
-        self.ceiling = max(self.floor, min(ceiling, recall_pool.MAX_POOL_PROCESSES))
+        self.ceiling = max(1, min(ceiling, recall_pool.MAX_POOL_PROCESSES))
         self._tier = weakref.ref(tier)
         self._argv = argv
         self._env = env
@@ -135,9 +185,9 @@ class StorePool:
         self._down_until = 0.0
         self._next_id = 0
         self._closed = False
+        self._recalls: deque[float] = deque(maxlen=256)
+        self._reaper: threading.Thread | None = None
         self.spawns = 0
-        self._reaper = threading.Thread(target=self._reap_loop, name="kc-recall2-reap", daemon=True)
-        self._reaper.start()
 
     # sizing
 
@@ -157,18 +207,50 @@ class StorePool:
     def _live(self) -> int:
         return len(self._idle) + len(self._busy)
 
-    def _start_locked(self, wanted: int) -> None:
-        """Start children until *wanted* are live or starting, within the ceiling."""
-        if self._closed or _now() < self._down_until:
+    def demand(self) -> int:
+        """Recalls of this store in the last :data:`DEMAND_WINDOW_SECS`."""
+        cutoff = _now() - DEMAND_WINDOW_SECS
+        with self._cond:
+            return sum(1 for t in self._recalls if t >= cutoff)
+
+    def grow(self, wanted: int) -> None:
+        """Start children until *wanted* are live or starting, within this store's
+        ceiling and the machine's :data:`MAX_CHILDREN`. A busier store takes an idle
+        child from a quieter one when the machine is full."""
+        with self._cond:
+            if self._closed or _now() < self._down_until:
+                return
+            missing = min(wanted, self.ceiling) - self._live() - self._starting
+        if missing <= 0:
             return
-        missing = min(wanted, self.ceiling) - self._live() - self._starting
-        for _ in range(max(0, missing)):
-            self._starting += 1
+        granted = _budget.take(missing)
+        if granted < missing:
+            granted += _reclaim_for(self, missing - granted)
+        if not granted:
+            return
+        with self._cond:
+            # Another caller may have started some meanwhile: hand back the rest.
+            room = 0 if self._closed else min(wanted, self.ceiling) - self._live() - self._starting
+            start = max(0, min(granted, room))
+            self._starting += start
+            if self._reaper is None or not self._reaper.is_alive():
+                self._reaper = threading.Thread(
+                    target=self._reap_loop, name="kc-recall2-reap", daemon=True
+                )
+                self._reaper.start()
+        if granted > start:
+            _budget.give(granted - start)
+        for _ in range(start):
             threading.Thread(target=self._bring_up, name="kc-recall2-spawn", daemon=True).start()
 
-    def ensure_floor(self) -> None:
+    def shed_idle(self) -> bool:
+        """Stop this store's longest-idle child for a busier store; ``False`` if none."""
         with self._cond:
-            self._start_locked(self.floor)
+            if not self._idle:
+                return False
+            child = self._idle.pop(0)
+        child.close()
+        return True
 
     def _warm_job(self) -> dict[str, Any]:
         return {
@@ -195,18 +277,21 @@ class StorePool:
         except ChildUnavailable as exc:
             if conn is not None:
                 conn.close()
+            _budget.give()
             with self._cond:
                 self._starting -= 1
                 self._backoff_locked(f"could not start: {exc}")
+                self._cond.notify_all()
             return
+        child = _Child(conn)
         with self._cond:
             self._starting -= 1
-            if self._closed:
-                conn.close()
+            if not self._closed:
+                self.spawns += 1
+                self._idle.append(child)
+                self._cond.notify()
                 return
-            self.spawns += 1
-            self._idle.append(_Child(conn))
-            self._cond.notify()
+        child.close()
 
     def _backoff_locked(self, why: str) -> None:
         self._failures += 1
@@ -226,30 +311,48 @@ class StorePool:
     # jobs
 
     def acquire(self, wait: float = WAIT_FOR_CHILD_SECS) -> _Child | None:
-        """A warm free child, or ``None`` when the caller must run in the gateway."""
+        """A warm free child, or ``None`` when the caller must run in the gateway.
+
+        Every call counts as a recall of this store. The first child is asked for by
+        the second recall within :data:`REPEAT_WINDOW_SECS`; until one is warm, every
+        call runs in the gateway.
+        """
         with self._cond:
             if self._closed:
                 return None
-            self._start_locked(self.floor)
+            now = _now()
+            repeat = bool(self._recalls) and now - self._recalls[-1] <= REPEAT_WINDOW_SECS
+            self._recalls.append(now)
+            if self._idle:
+                return self._take_locked()
             if not self._live():
-                return None  # nothing warm yet: the gateway answers
-            if not self._idle:
+                wanted = START_CHILDREN if repeat or self._starting else 0
+                waiting = False
+            else:
                 self._waiting += 1
-                try:
-                    self._start_locked(len(self._busy) + self._waiting)
-                    deadline = _now() + wait
-                    while not self._idle and not self._closed and self._live():
-                        remaining = deadline - _now()
-                        if remaining <= 0:
-                            return None
-                        self._cond.wait(remaining)
-                finally:
-                    self._waiting -= 1
-                if not self._idle or self._closed:
-                    return None
-            child = self._idle.pop()
-            self._busy.add(child)
-            return child
+                wanted = len(self._busy) + self._waiting
+                waiting = True
+        self.grow(wanted)
+        if not waiting:
+            return None
+        with self._cond:
+            try:
+                deadline = _now() + wait
+                while not self._idle and not self._closed and self._live():
+                    remaining = deadline - _now()
+                    if remaining <= 0:
+                        return None
+                    self._cond.wait(remaining)
+            finally:
+                self._waiting -= 1
+            if not self._idle or self._closed:
+                return None
+            return self._take_locked()
+
+    def _take_locked(self) -> _Child:
+        child = self._idle.pop()
+        self._busy.add(child)
+        return child
 
     def release(self, child: _Child, outcome: str) -> None:
         """Return *child* after a job: ``ok``, ``recycled`` (it is exiting past its
@@ -263,13 +366,12 @@ class StorePool:
                 self._down_until = 0.0
                 self._cond.notify()
                 return
-        child.conn.close()
+        child.close()
         with self._cond:
             if outcome == "lost":
                 self._backoff_locked("a recall was lost")
             # Waiters re-check: with no live child left they go to the gateway.
             self._cond.notify_all()
-            self._start_locked(self.floor)
 
     def run(
         self, child: _Child, job: dict[str, Any], serve: dict[str, Callable]
@@ -297,7 +399,7 @@ class StorePool:
                 return
 
     def reap(self) -> bool:
-        """Stop idle children above the floor and dead ones; ``False`` once closed."""
+        """Stop dead children and idle ones; ``False`` once the pool holds none."""
         if self._tier() is None:
             self.close()
         stop: list[_Child] = []
@@ -305,25 +407,28 @@ class StorePool:
             if self._closed:
                 return False
             now = _now()
-            keep: list[_Child] = []
-            for child in self._idle:
-                if not child.alive:
-                    stop.append(child)
-                else:
-                    keep.append(child)
+            keep = [c for c in self._idle if c.alive]
+            stop = [c for c in self._idle if not c.alive]
             # Oldest idle first: the list is most recently used last.
-            surplus = len(keep) + len(self._busy) - self.floor
             for child in list(keep):
-                if surplus <= 0:
-                    break
-                if now - child.last_job_end >= SHRINK_IDLE_SECS:
+                live = len(keep) + len(self._busy)
+                idle_for = now - child.last_job_end
+                if (live > START_CHILDREN and idle_for >= SHRINK_IDLE_SECS) or (
+                    idle_for >= IDLE_STOP_SECS
+                ):
                     keep.remove(child)
                     stop.append(child)
-                    surplus -= 1
             self._idle = keep
-            self._start_locked(self.floor)
+            # An empty pool closes, so a later recall builds a fresh one; one that
+            # is backing off stays, so its backoff still holds.
+            empty = not self._live() and not self._starting and now >= self._down_until
+            if empty:
+                self._closed = True
         for child in stop:
-            child.conn.close()
+            child.close()
+        if empty:
+            _forget(self)
+            return False
         return True
 
     def close(self) -> None:
@@ -334,12 +439,34 @@ class StorePool:
             self._busy = set()
             self._cond.notify_all()
         for child in children:
-            child.conn.close()
+            child.close()
+        _forget(self)
 
 
 _pools: dict[tuple[str, str], StorePool] = {}
 _pools_lock = threading.Lock()
 _atexit_registered = False
+
+
+def _forget(pool: StorePool) -> None:
+    with _pools_lock:
+        if _pools.get((pool.db_path, pool.store_name)) is pool:
+            del _pools[(pool.db_path, pool.store_name)]
+
+
+def _reclaim_for(pool: StorePool, n: int) -> int:
+    """Slots freed for *pool* by stopping idle children of quieter stores."""
+    mine = pool.demand()
+    with _pools_lock:
+        others = [p for p in _pools.values() if p is not pool]
+    others.sort(key=lambda p: p.demand())
+    got = 0
+    for other in others:
+        while got < n and other.demand() < mine and other.shed_idle():
+            got += _budget.take(1)
+        if got >= n:
+            break
+    return got
 
 
 def _eligible(tier: Any, store_name: str | None) -> bool:
@@ -359,7 +486,7 @@ def _eligible(tier: Any, store_name: str | None) -> bool:
 
 
 def pool_for(tier: Any, store_name: str | None) -> StorePool | None:
-    """The pool for *tier*'s store, started on first use; ``None`` when not eligible."""
+    """The pool for *tier*'s store (no children until wanted); ``None`` when not eligible."""
     global _atexit_registered
     if not _eligible(tier, store_name):
         return None
@@ -367,13 +494,19 @@ def pool_for(tier: Any, store_name: str | None) -> StorePool | None:
     key = (str(tier._db_path), store_name)
     with _pools_lock:
         pool = _pools.get(key)
-        if pool is not None and (
-            pool._closed or pool.embedding_dim != getattr(tier, "_embedding_dim", None)
-        ):
-            pool.close()
-            pool = None
-        if pool is None:
-            pool = _pools[key] = StorePool(tier, store_name)
+        stale = pool is not None and (
+            pool._closed
+            or pool._tier() is not tier
+            or pool.embedding_dim != getattr(tier, "_embedding_dim", None)
+        )
+    if pool is not None and stale:
+        pool.close()
+        pool = None
+    if pool is None:
+        with _pools_lock:
+            pool = _pools.get(key)
+            if pool is None:
+                pool = _pools[key] = StorePool(tier, store_name)
             if not _atexit_registered:
                 atexit.register(shutdown)
                 _atexit_registered = True
@@ -384,7 +517,6 @@ def shutdown() -> None:
     """Stop every store's children."""
     with _pools_lock:
         pools = list(_pools.values())
-        _pools.clear()
     for pool in pools:
         pool.close()
 

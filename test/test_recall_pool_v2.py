@@ -85,15 +85,22 @@ def alice(home: Path):
 @pytest.fixture
 def on(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(rp2, "ENABLED", True)
-    monkeypatch.setattr(rp2, "FLOOR", 1)
     yield
     rp2.shutdown()
+
+
+@pytest.fixture(autouse=True)
+def _small_pools(monkeypatch: pytest.MonkeyPatch):
+    """One child per wanted store and a fresh machine-wide count, for every test."""
+    monkeypatch.setattr(rp2, "START_CHILDREN", 1)
+    monkeypatch.setattr(rp2, "MAX_CHILDREN", 8)
+    monkeypatch.setattr(rp2, "_budget", rp2._Budget())
 
 
 def _warm_pool(tier, name: str) -> rp2.StorePool:
     pool = rp2.pool_for(tier, name)
     assert pool is not None
-    pool.ensure_floor()
+    pool.grow(1)
     done = threading.Event()
 
     def ready() -> None:
@@ -336,12 +343,12 @@ class _Tier:
         self._embedding_dim = _DIM
 
 
-def _stub_pool(tmp_path, monkeypatch, body: str, *, floor=1, ceiling=4) -> rp2.StorePool:
+def _stub_pool(tmp_path, monkeypatch, body: str, *, ceiling=4, name="member-stub") -> rp2.StorePool:
+    tmp_path.mkdir(exist_ok=True)
     tier = _Tier(tmp_path / "memory.db")
     pool = rp2.StorePool(
         tier,
-        "member-stub",
-        floor=floor,
+        name,
         ceiling=ceiling,
         argv=_stub(tmp_path, body),
         free_memory_mb=_ROOMY,
@@ -381,8 +388,24 @@ class TestColdAndLost:
         tier, calls = _gateway_tier()
         try:
             assert _call(tier) == {"from": "gateway"}
-            assert calls == ["q"]
+            assert _call(tier) == {"from": "gateway"}
+            assert calls == ["q", "q"]
             assert pool.counts()["starting"] == 1
+        finally:
+            pool.close()
+
+    def test_a_store_recalled_once_starts_no_process(self, tmp_path, monkeypatch) -> None:
+        clock = [1000.0]
+        monkeypatch.setattr(rp2, "_now", lambda: clock[0])
+        pool = _stub_pool(tmp_path, monkeypatch, _ANSWER)
+        tier, calls = _gateway_tier()
+        try:
+            assert _call(tier) == {"from": "gateway"}
+            clock[0] += rp2.REPEAT_WINDOW_SECS + 1
+            assert _call(tier) == {"from": "gateway"}
+            assert calls == ["q", "q"]
+            assert pool.counts() == {"idle": 0, "busy": 0, "starting": 0, "waiting": 0}
+            assert pool._reaper is None and rp2._budget.used == 0
         finally:
             pool.close()
 
@@ -390,7 +413,7 @@ class TestColdAndLost:
         pool = _stub_pool(tmp_path, monkeypatch, _ANSWER)
         tier, calls = _gateway_tier()
         try:
-            pool.ensure_floor()
+            pool.grow(1)
             assert _until(lambda: pool.counts()["idle"] == 1)
             assert _call(tier) == {"from": "child"}
             assert calls == []
@@ -409,7 +432,7 @@ class TestColdAndLost:
         pool = _stub_pool(tmp_path, monkeypatch, body)
         tier, calls = _gateway_tier()
         try:
-            pool.ensure_floor()
+            pool.grow(1)
             assert _until(lambda: pool.counts()["idle"] == 1)
             assert _call(tier) == {"from": "gateway"}
             assert calls == ["q"]
@@ -425,7 +448,7 @@ class TestColdAndLost:
         pool = _stub_pool(tmp_path, monkeypatch, body)
         tier, calls = _gateway_tier()
         try:
-            pool.ensure_floor()
+            pool.grow(1)
             assert _until(lambda: pool.counts()["idle"] == 1)
             assert _call(tier) == {"from": "gateway"}
             assert calls == ["q"]
@@ -436,7 +459,7 @@ class TestColdAndLost:
     def test_a_released_store_stops_its_pool(self, tmp_path, monkeypatch) -> None:
         pool = _stub_pool(tmp_path, monkeypatch, _ANSWER)
         try:
-            pool.ensure_floor()
+            pool.grow(1)
             assert _until(lambda: pool.counts()["idle"] == 1)
             del pool._tier_keep
             assert pool.reap() is False
@@ -457,13 +480,13 @@ class TestElastic:
                 time.sleep(0.01)
         {_ANSWER}
         """
-        pool = _stub_pool(tmp_path, monkeypatch, body, floor=1, ceiling=3)
+        pool = _stub_pool(tmp_path, monkeypatch, body, ceiling=3)
         tier, calls = _gateway_tier()
         clock = [1000.0]
         monkeypatch.setattr(rp2, "_now", lambda: clock[0])
         results: list[dict] = []
         try:
-            pool.ensure_floor()
+            pool.grow(1)
             assert _until(lambda: pool.counts()["idle"] == 1)
             callers = [
                 threading.Thread(target=lambda: results.append(_call(tier))) for _ in range(3)
@@ -483,16 +506,43 @@ class TestElastic:
             clock[0] += 2
             pool.reap()
             assert pool.counts()["idle"] == 1
+            # A quiet store goes back to no process at all.
+            clock[0] += rp2.IDLE_STOP_SECS
+            assert pool.reap() is False
+            assert pool.pids() == [] and rp2._budget.used == 0
         finally:
             pool.close()
+
+    def test_the_machine_cap_serves_the_busier_store_first(self, tmp_path, monkeypatch) -> None:
+        monkeypatch.setattr(rp2, "MAX_CHILDREN", 1)
+        quiet = _stub_pool(tmp_path / "a", monkeypatch, _ANSWER, name="member-a")
+        busy = _stub_pool(tmp_path / "b", monkeypatch, _ANSWER, name="member-b")
+        # Registered as pool_for would; close() takes each out again.
+        rp2._pools[(quiet.db_path, quiet.store_name)] = quiet
+        rp2._pools[(busy.db_path, busy.store_name)] = busy
+        try:
+            quiet.grow(1)
+            assert _until(lambda: quiet.counts()["idle"] == 1)
+            # The machine is full: a store no busier than the holder gets nothing.
+            busy.grow(1)
+            assert busy.counts()["starting"] == 0 and len(quiet.pids()) == 1
+            for _ in range(3):
+                busy._recalls.append(rp2._now())
+            busy.grow(1)
+            assert quiet.pids() == [], "the quieter store gave its idle child up"
+            assert _until(lambda: busy.counts()["idle"] == 1)
+            assert rp2._budget.used == 1
+        finally:
+            quiet.close()
+            busy.close()
 
     def test_no_child_starts_while_spawning_backs_off(self, tmp_path, monkeypatch) -> None:
         clock = [1000.0]
         monkeypatch.setattr(rp2, "_now", lambda: clock[0])
-        pool = _stub_pool(tmp_path, monkeypatch, "sys.exit(3)", floor=1)
+        pool = _stub_pool(tmp_path, monkeypatch, "sys.exit(3)")
         tier, calls = _gateway_tier()
         try:
-            pool.ensure_floor()
+            pool.grow(1)
             assert _until(lambda: pool._failures == 1 and pool.counts()["starting"] == 0)
             assert _call(tier) == {"from": "gateway"}
             assert pool.counts()["starting"] == 0
