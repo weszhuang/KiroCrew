@@ -12564,13 +12564,16 @@ pod's resources; and `pod status --json` names the pod's checkout pin as `pin` w
 `build` (`read_json.build`): `{checkout, venv, venv_present, dist}`, where `venv` and
 `dist` are `provision.has_venv` and `provision.has_dist` as `pod up` requires them and
 `venv_present` is the venv binary alone (`has_venv(..., require_stamp=False)`), for a
-checkout provisioning does not stamp. `pin` is `absent` only when the env file does not
-exist (`os.lstat` raised `FileNotFoundError`); `unset` for an env file with no `CHECKOUT`;
-`pinned` with the path as boot expands it; and `unreadable` for every other case: a stat
-error, a refusal of the gateway's no-follow read (`hooks.safe_read_file_bytes_nolink`
-within the pods directory: a link at the name, a hardlinked or non-regular file, a
-descriptor that resolves outside the directory or onto a sensitive path), a file over
-64 KiB, a read error and a file that does not decode. An `unreadable` pin names no
+checkout provisioning does not stamp. `pin` is `absent` only when the open finds no env
+file (`FileNotFoundError`); `unset` for an env file with no `CHECKOUT`;
+`pinned` with the path as boot expands it; and `unreadable` for every other case
+(`read_json._read_pin_bytes`): a link or other reparse point at the name, wherever it
+points, inside the pods directory too, refused by the open itself
+(`platform_compat.open_file_no_reparse` at the name, `O_NOFOLLOW` on POSIX, nonblocking
+so a FIFO cannot hang it), a descriptor that is not a regular file or has more than one
+link, a file over 64 KiB, any other open or read error and a file that does not decode.
+A pod name has no separator, so the name is the only component below the pods
+directory. An `unreadable` pin names no
 checkout, gives `build: null` (no checkout is guessed past it) and writes one SEL row,
 operation `pod.status`, outcome `denied`, resources `name=<pod>`, error
 `checkout pin unreadable`. The `build` lookup takes the strictly read pin while it names a
@@ -12584,9 +12587,11 @@ stay `pod prune --dry-run --json`'s, and every lifecycle verb (`up`, `down`, `re
 field is a fact the CLI already read for its own verbs, now printed. The pin read is the
 one fail-closed part, and it is there because the pods directory is agent-writable: an app
 that refuses to act on a pod pinned to another checkout reads `pinned` with the checkout it
-means as the only yes, so a planted link, a hardlink to another file, a directory, a file
-the gateway cannot read and an unknown stat all answer `unreadable`, never `absent` and
-never a checkout, and each leaves a denial row. Pinned by `test/test_pod_read_json.py`.
+means as the only yes, so a planted link (to a file anywhere, another pod's env file
+included), a hardlink to another file, a directory, a file the CLI cannot read and an
+open that fails for any reason but a missing file all answer `unreadable`, never
+`absent` and never a checkout, and each leaves a denial row. Pinned by
+`test/test_pod_read_json.py`.
 
 **Not in it yet.** The names the apps reach that this package does not cover stay
 private and keep their `_host.py` gap: chat slot and auto-nudge internals (they belong

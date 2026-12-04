@@ -22,7 +22,7 @@ from pod_helpers import (  # noqa: F401 -- the autouse fixtures register by impo
     _systemd_backend,
 )
 
-from kiro_crew import hooks
+from kiro_crew import platform_compat
 from kiro_crew.pod import cli as pod_cli
 from kiro_crew.pod import provision as prov
 from kiro_crew.pod import read_json
@@ -115,6 +115,24 @@ class TestPin:
         )
         assert audits == [("pod.status", "denied", "name=demo", "checkout pin unreadable")]
 
+    def test_a_symlink_to_another_pod_env_file_is_unreadable_and_audited(
+        self, plane: PodConfig, tmp_path: Path, capsys, audits
+    ) -> None:
+        """A link whose target is a plain one-link file inside the pods directory is refused too.
+
+        Resolving the name before the no-follow open would land on the target, which
+        passes every other check, and name another pod's checkout as this one's pin.
+        """
+        rt.write_env_file(plane, "other", {"CHECKOUT": str(tmp_path / "elsewhere")})
+        plane.env_file("demo").symlink_to(plane.env_file("other"))
+        row = _status(plane, capsys)
+        assert (row["pin"], row["checkout"], row["build"]) == (
+            read_json.PIN_UNREADABLE,
+            None,
+            None,
+        )
+        assert audits == [("pod.status", "denied", "name=demo", "checkout pin unreadable")]
+
     def test_a_directory_at_the_env_file_is_unreadable(
         self, plane: PodConfig, capsys, audits
     ) -> None:
@@ -134,44 +152,36 @@ class TestPin:
         assert _status(plane, capsys)["pin"] == read_json.PIN_UNREADABLE
 
     @pytest.mark.parametrize("error", [PermissionError("denied"), OSError("io")])
-    def test_a_stat_that_fails_is_unreadable_not_absent(
+    def test_an_open_that_fails_is_unreadable_not_absent(
         self, plane: PodConfig, monkeypatch: pytest.MonkeyPatch, error: OSError
     ) -> None:
-        """Only FileNotFoundError says the file is missing; any other stat error is unknown."""
+        """Only FileNotFoundError says the file is missing; any other open error is unknown."""
+        rt.write_env_file(plane, "demo", {"CHECKOUT": "/x"})
 
-        def _fail(path: object) -> os.stat_result:
+        def _fail(path: object, **k: object) -> int:
             raise error
 
-        monkeypatch.setattr(read_json.os, "lstat", _fail)
+        monkeypatch.setattr(platform_compat, "open_file_no_reparse", _fail)
         assert read_json.pin(plane, "demo") == {
             "pin": read_json.PIN_UNREADABLE,
             "checkout": None,
         }
 
-    def test_a_read_gate_that_raises_is_unreadable(
+    def test_the_open_is_the_no_reparse_open_of_the_name(
         self, plane: PodConfig, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """The leaf is opened at its own name, never at a resolved path."""
         rt.write_env_file(plane, "demo", {"CHECKOUT": "/x"})
+        real = platform_compat.open_file_no_reparse
+        seen: list[tuple[str, dict[str, object]]] = []
 
-        def _raise(*a: object, **k: object) -> bytes:
-            raise OSError("sharing violation")
+        def _record(path: object, **k: object) -> int:
+            seen.append((str(path), k))
+            return real(path, **k)
 
-        monkeypatch.setattr(hooks, "safe_read_file_bytes_nolink", _raise)
-        assert read_json.pin(plane, "demo")["pin"] == read_json.PIN_UNREADABLE
-
-    def test_the_read_goes_through_the_gate_inside_the_pods_dir(
-        self, plane: PodConfig, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        rt.write_env_file(plane, "demo", {"CHECKOUT": "/x"})
-        seen: list[tuple[str, object]] = []
-
-        def _gate(raw: str, within_root: object = None, **k: object) -> bytes | None:
-            seen.append((raw, within_root))
-            return None
-
-        monkeypatch.setattr(hooks, "safe_read_file_bytes_nolink", _gate)
-        assert read_json.pin(plane, "demo")["pin"] == read_json.PIN_UNREADABLE
-        assert seen == [(str(plane.env_file("demo")), str(plane.pods_dir))]
+        monkeypatch.setattr(platform_compat, "open_file_no_reparse", _record)
+        assert read_json.pin(plane, "demo")["pin"] == read_json.PIN_PINNED
+        assert seen == [(str(plane.env_file("demo")), {"nonblocking": True, "links_only": True})]
 
 
 class TestBuild:

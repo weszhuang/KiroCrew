@@ -11,9 +11,11 @@ and to each ``ls`` row, and the ones :func:`pin` and :func:`build` add to ``stat
 from __future__ import annotations
 
 import os
+import stat
 from pathlib import Path
 from typing import Any
 
+from kiro_crew import platform_compat
 from kiro_crew.pod import provision as prov
 from kiro_crew.pod import runtime as rt
 from kiro_crew.pod.config import PodConfig
@@ -61,37 +63,52 @@ def logs(cfg: PodConfig, name: str, lines: int) -> dict[str, Any]:
     return {"name": name, "lines": lines, "log": rt.recent_journal(cfg, name, lines)}
 
 
+def _read_pin_bytes(path: Path) -> bytes:
+    """The env file at *path*, opened at its own name, or :class:`OSError`.
+
+    The open refuses a link or any other reparse point standing for another name at the
+    final component in the same operation that opens it
+    (:func:`platform_compat.open_file_no_reparse`, ``O_NOFOLLOW`` on POSIX), so a link
+    planted at the name is refused wherever it points, inside the pods directory too.
+    ``O_NONBLOCK`` keeps a FIFO from hanging the open. The descriptor must then be a
+    regular file with one link, so a hardlink to another file's bytes is refused, and at
+    most :data:`_PIN_MAX_BYTES` long. A pod name has no separator, so the name is the
+    only component below the pods directory. A missing file raises
+    :class:`FileNotFoundError`; every other refusal raises another :class:`OSError`.
+    """
+    fd = platform_compat.open_file_no_reparse(path, nonblocking=True, links_only=True)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"{path} is not a regular file")
+        if st.st_nlink != 1:
+            raise OSError(f"{path} has {st.st_nlink} links")
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            raw = fh.read(_PIN_MAX_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > _PIN_MAX_BYTES:
+        raise OSError(f"{path} is over {_PIN_MAX_BYTES} bytes")
+    return raw
+
+
 def pin(cfg: PodConfig, name: str) -> dict[str, str | None]:
     """The checkout pod *name*'s env file pins: ``{"pin": <state>, "checkout": ...}``.
 
     Fail-closed, unlike :func:`rt.read_env_file`, which answers ``{}`` for any file it
     cannot read: the pods directory is agent-writable, so a caller that acts on a pod
     only when it is pinned to the checkout it means must never read "cannot read" as
-    "not pinned". Only a missing file is :data:`PIN_ABSENT`. A file is read through the
-    gateway's no-follow read inside the pods directory, which refuses a link at the
-    name, a hardlinked or non-regular file and a descriptor that resolves outside the
-    directory or onto a sensitive path; that refusal, any other error and a file that
-    does not decode are :data:`PIN_UNREADABLE`, and the checkout is then never named.
+    "not pinned". Only a file the open finds missing is :data:`PIN_ABSENT`. A link at
+    the name, a hardlinked or non-regular file, a file over the cap, any other open or
+    read error and a file that does not decode are :data:`PIN_UNREADABLE`
+    (:func:`_read_pin_bytes`), and the checkout is then never named.
     """
     path = cfg.env_file(name)
     try:
-        os.lstat(path)
+        values = rt._decode_env_file(path, _read_pin_bytes(path))
     except FileNotFoundError:
         return {"pin": PIN_ABSENT, "checkout": None}
-    except OSError:
-        return {"pin": PIN_UNREADABLE, "checkout": None}
-    # Imported here: the hooks read gate pulls in the security stack, which the other
-    # pod verbs never load.
-    from kiro_crew import hooks
-
-    try:
-        raw = hooks.safe_read_file_bytes_nolink(
-            str(path), within_root=str(cfg.pods_dir), max_bytes=_PIN_MAX_BYTES
-        )
-        values = None if raw is None else rt._decode_env_file(path, raw)
-    except (OSError, ValueError, rt.PodError, hooks.FileTooLargeError):
-        values = None
-    if values is None:
+    except (OSError, ValueError, rt.PodError):
         return {"pin": PIN_UNREADABLE, "checkout": None}
     checkout = values.get("CHECKOUT", "").strip()
     if not checkout:
