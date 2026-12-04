@@ -25,6 +25,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
+from kiro_crew.consolidation_person_facts import PERSON_FACTS_RULE
 from kiro_crew.memory_provider import chokepoints
 from kiro_crew.memory_provider.contract import NewItem, ProviderError, truncate_text
 
@@ -47,8 +48,9 @@ _EXTRACTION_PROMPT = (
     "At most 5.\n"
     '4. "lessons": array of {"rule": "...", "applies": "always" | "on_topic"} for '
     "corrections the user taught without asking to remember them. At most 5. "
-    "{lesson_rule}{several_people}\n\n"
-    "## Conversation to Process\n{conversation}\n\nRespond with ONLY valid JSON, no "
+    "{lesson_rule}\n\n"
+    + PERSON_FACTS_RULE
+    + "{several_people}\n\n## Conversation to Process\n{conversation}\n\nRespond with ONLY valid JSON, no "
     "markdown fences."
 )
 
