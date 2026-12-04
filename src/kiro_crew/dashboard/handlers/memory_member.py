@@ -379,7 +379,7 @@ async def api_memory_recall(request: web.Request) -> web.Response:
             ) as sink,
             memory_usage.collect() as uses,
         ):
-            result: dict = {}
+            result = {}
             if tier is not None:
                 keep = _memory_recall_keep(state, session, query, decision_pending, name)
                 recall_kwargs: dict[str, Any] = {

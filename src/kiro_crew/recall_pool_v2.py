@@ -602,7 +602,9 @@ def _restate_operating_point(tier: Any, result: dict) -> None:
     from kiro_crew.memory_recall import v2_operating_point
 
     evidence = result.get("retrieval")
-    point = evidence.get("operating_point") if isinstance(evidence, dict) else None
+    if not isinstance(evidence, dict):
+        return
+    point = evidence.get("operating_point")
     if not isinstance(point, dict):
         return
     instructed = point.get("short_cosine_floor") == memory_v2.INSTRUCTED_SHORT_COSINE_FLOOR
